@@ -449,9 +449,8 @@ fn default_route(_doc: &DocumentMut, _input: &RowInput<'_>) -> Result<Route, App
 /// 写进 `config.toml` 的路由。
 #[derive(Debug, Clone)]
 pub enum RouteWrite {
-    /// 官方直连：不写选路。live 里已有 custom 表时改写成休眠形态（本地代理地址加占位
-    /// Key）：Codex 按 provider id 给会话分桶，表一删，第三方的旧会话就 resume 不了。
-    Official { dormant_base_url: String },
+    /// 官方直连。已有 custom 表时保留使用官方登录的镜像，供该 provider 的旧会话恢复。
+    Official,
     /// 官方直连且开了「统一会话历史」：选路写 custom，表是官方镜像（认证走官方登录）。
     OfficialMirror,
     /// 第三方（直连或代理契约）：选路写 custom。
@@ -469,7 +468,7 @@ pub enum RouteWrite {
 impl RouteWrite {
     fn selector(&self) -> Option<&str> {
         match self {
-            Self::Official { .. } | Self::Default => None,
+            Self::Official | Self::Default => None,
             Self::OfficialMirror | Self::Custom(_) => Some(ROUTE_ID),
             Self::BuiltIn { id, .. } => Some(id),
             Self::OfficialProxy { unified, .. } => unified.then_some(ROUTE_ID),
@@ -767,10 +766,14 @@ impl CodexConfigPatch {
         }
 
         match &self.route {
-            RouteWrite::Official { dormant_base_url } => {
+            RouteWrite::Official => {
                 if providers.contains_key(ROUTE_ID) {
-                    let dormant = proxy_route_table(ROUTE_ID, dormant_base_url, false);
-                    put_table(providers, ROUTE_ID, dormant, container_inline);
+                    put_table(
+                        providers,
+                        ROUTE_ID,
+                        official_mirror_table(None, true),
+                        container_inline,
+                    );
                 }
             }
             RouteWrite::Default | RouteWrite::BuiltIn { table: None, .. } => {
@@ -1170,15 +1173,23 @@ mod tests {
 
     #[test]
     fn leaving_the_official_proxy_route_drops_the_reroute() {
-        let proxied = apply(official_proxy(false), "model = \"gpt-5.5\"\n").to_string();
-        let direct = apply(
-            RouteWrite::Official {
-                dormant_base_url: PROXY.to_string(),
-            },
-            &proxied,
-        );
+        let live = r#"
+[model_providers.custom]
+name = "Relay"
+base_url = "https://relay.example/v1"
+"#;
+        let proxied = apply(official_proxy(false), live).to_string();
+        assert!(proxied.contains(PROXY_TOKEN_PLACEHOLDER));
+        let direct = apply(RouteWrite::Official, &proxied);
         assert!(direct.get("openai_base_url").is_none(), "{direct}");
         assert!(direct.get("model_provider").is_none(), "{direct}");
+        let mirror = direct["model_providers"][ROUTE_ID].as_table().unwrap();
+        assert!(mirror.get("base_url").is_none(), "{direct}");
+        assert!(
+            mirror.get("experimental_bearer_token").is_none(),
+            "{direct}"
+        );
+        assert_eq!(mirror["requires_openai_auth"].as_bool(), Some(true));
 
         let mut relay = Table::new();
         relay.insert("name", toml_edit::value("relay"));

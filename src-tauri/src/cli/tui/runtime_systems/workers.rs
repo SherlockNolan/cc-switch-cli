@@ -107,17 +107,35 @@ fn codex_history_save_loop(
     operation_tx: mpsc::Sender<CodexHistoryOperation>,
 ) {
     while let Ok(req) = rx.recv() {
+        let (request_id, enabled, migrate_existing, restore_after_disable) = match req {
+            CodexHistoryReq::Copy {
+                request_id,
+                history,
+            } => {
+                let result = load_state()
+                    .map_err(|err| err.to_string())
+                    .and_then(|state| history.run(&state));
+                let _ = tx.send(CodexHistoryMsg::Copied { request_id, result });
+                continue;
+            }
+            CodexHistoryReq::SetUnifiedHistory {
+                request_id,
+                enabled,
+                migrate_existing,
+                restore_after_disable,
+            } => (request_id, enabled, migrate_existing, restore_after_disable),
+        };
         let result = load_state().map_err(|e| e.to_string()).and_then(|state| {
             crate::services::codex_history::set_unified_session_history_enabled(
                 &state,
-                req.enabled,
-                req.migrate_existing,
+                enabled,
+                migrate_existing,
             )
             .map_err(|e| e.to_string())
         });
 
         let changed = result.as_ref().is_ok_and(|outcome| outcome.changed);
-        if changed && req.enabled {
+        if changed && enabled {
             queue_codex_history_operation(
                 &operation_tx,
                 &tx,
@@ -126,12 +144,12 @@ fn codex_history_save_loop(
         }
 
         let _ = tx.send(CodexHistoryMsg::Saved {
-            request_id: req.request_id,
-            enabled: req.enabled,
+            request_id,
+            enabled,
             result,
         });
 
-        if changed && !req.enabled && req.restore_after_disable {
+        if changed && !enabled && restore_after_disable {
             queue_codex_history_operation(&operation_tx, &tx, CodexHistoryOperation::Restore);
         }
     }
@@ -3892,7 +3910,7 @@ mod tests {
 
         system
             .req_tx
-            .send(CodexHistoryReq {
+            .send(CodexHistoryReq::SetUnifiedHistory {
                 request_id: 1,
                 enabled: true,
                 migrate_existing: false,
@@ -3919,7 +3937,7 @@ mod tests {
 
         system
             .req_tx
-            .send(CodexHistoryReq {
+            .send(CodexHistoryReq::SetUnifiedHistory {
                 request_id: 2,
                 enabled: false,
                 migrate_existing: false,

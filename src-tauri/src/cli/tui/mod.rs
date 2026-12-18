@@ -2273,6 +2273,8 @@ fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
         | Action::SetClaudePluginIntegration { .. }
         | Action::SetPreserveCodexOfficialAuth { .. }
         | Action::SetCodexUnifiedSessionHistory { .. }
+        | Action::CodexStopProcesses { .. }
+        | Action::CodexCopyHistory(_)
         | Action::SetPreferredEditor { .. }
         | Action::SetManagedProxyForCurrentApp { .. }
         | Action::SetLanguage(_)
@@ -2711,14 +2713,40 @@ fn queue_codex_history_action(
     tracker: &mut RequestTracker,
     action: Action,
 ) -> Action {
-    let Action::SetCodexUnifiedSessionHistory {
-        enabled,
-        migrate_existing,
-        restore_after_disable,
-    } = action
-    else {
+    use crate::cli::codex_switch;
+    if let Action::CodexStopProcesses { history, stop } = action {
+        if stop {
+            match codex_switch::stop_processes() {
+                Ok(message) => app.push_toast(message, ToastKind::Info),
+                Err(err) => app.push_toast(err, ToastKind::Warning),
+            }
+        }
+        app.overlay = app::Overlay::Confirm(app::ConfirmOverlay {
+            title: crate::t!("Copy Codex history", "同步 Codex 聊天历史").into(),
+            message: codex_switch::copy_prompt().into(),
+            action: app::ConfirmAction::CodexCopyHistory(history),
+        });
+        return Action::None;
+    }
+
+    if tracker.active.is_some()
+        && (matches!(action, Action::Quit)
+            || (matches!(action, Action::ProviderSwitch { .. })
+                && matches!(app.app_type, AppType::Codex)))
+    {
+        app.push_toast(
+            texts::tui_toast_codex_history_change_in_progress(),
+            ToastKind::Info,
+        );
+        return Action::None;
+    }
+
+    if !matches!(
+        action,
+        Action::SetCodexUnifiedSessionHistory { .. } | Action::CodexCopyHistory(_)
+    ) {
         return action;
-    };
+    }
 
     if tracker.active.is_some() {
         app.push_toast(
@@ -2737,16 +2765,34 @@ fn queue_codex_history_action(
     };
 
     let request_id = tracker.start();
-    if let Err(err) = tx.send(CodexHistoryReq {
-        request_id,
-        enabled,
-        migrate_existing,
-        restore_after_disable,
-    }) {
+    let request = match action {
+        Action::SetCodexUnifiedSessionHistory {
+            enabled,
+            migrate_existing,
+            restore_after_disable,
+        } => CodexHistoryReq::SetUnifiedHistory {
+            request_id,
+            enabled,
+            migrate_existing,
+            restore_after_disable,
+        },
+        Action::CodexCopyHistory(history) => CodexHistoryReq::Copy {
+            request_id,
+            history,
+        },
+        _ => unreachable!("Codex history action checked above"),
+    };
+    let copying = matches!(request, CodexHistoryReq::Copy { .. });
+    if let Err(err) = tx.send(request) {
         tracker.cancel();
         app.push_toast(
             texts::tui_toast_codex_history_request_failed(&err.to_string()),
             ToastKind::Error,
+        );
+    } else if copying {
+        app.push_toast(
+            crate::t!("Copying Codex history…", "正在复制 Codex 历史…"),
+            ToastKind::Info,
         );
     }
 

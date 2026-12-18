@@ -1215,17 +1215,6 @@ impl ProviderService {
                     action.previous_common_config_snippet.as_deref(),
                 )?;
             }
-            if let crate::live::project::codex::RouteWrite::Official { dormant_base_url } =
-                &mut plan.config.route
-            {
-                *dormant_base_url = futures::executor::block_on(
-                    state
-                        .proxy_service
-                        .build_proxy_urls_for_app(&AppType::Codex),
-                )
-                .map_err(AppError::Message)?
-                .1;
-            }
         }
         Ok(PreparedPostCommitAction { action, effect })
     }

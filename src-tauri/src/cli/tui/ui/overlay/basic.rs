@@ -56,6 +56,10 @@ pub(super) fn render_confirm_overlay(
             ("Esc", texts::tui_key_cancel()),
         ],
         ConfirmAction::ProviderApiFormatProxyNotice => &[("Enter", texts::tui_key_close())],
+        ConfirmAction::CodexStopProcesses(_) | ConfirmAction::CodexCopyHistory(_) => &[
+            ("Y", texts::tui_key_yes()),
+            ("Enter / N / Esc", crate::t!("Skip", "跳过")),
+        ],
         ConfirmAction::VisibleAppsAutoDetection => &[
             ("Enter", texts::tui_key_use_auto()),
             ("Esc", texts::tui_key_keep_current()),

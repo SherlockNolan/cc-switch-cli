@@ -6,6 +6,7 @@ mod agy_temp_launch;
 mod claude_temp_launch;
 #[cfg(unix)]
 mod codex_shared_launch;
+pub(crate) mod codex_switch;
 mod codex_temp_launch;
 pub mod commands;
 pub mod editor;

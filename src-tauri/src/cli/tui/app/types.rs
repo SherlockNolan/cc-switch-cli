@@ -4409,6 +4409,8 @@ pub enum ConfirmAction {
         selected: usize,
     },
     ProviderApiFormatProxyNotice,
+    CodexStopProcesses(crate::cli::codex_switch::HistoryCopy),
+    CodexCopyHistory(crate::cli::codex_switch::HistoryCopy),
     CommonConfigNotice,
     UsageQueryNotice,
     RebuildCodexUsage,

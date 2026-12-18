@@ -26,6 +26,21 @@ pub(crate) fn handle_codex_history_msg(
     msg: CodexHistoryMsg,
 ) {
     match msg {
+        CodexHistoryMsg::Copied { request_id, result } => {
+            if tracker.finish_if_active(request_id) {
+                match result {
+                    Ok(outcome) => {
+                        let kind = if outcome.failed == 0 {
+                            ToastKind::Success
+                        } else {
+                            ToastKind::Warning
+                        };
+                        app.push_toast(outcome.summary(), kind);
+                    }
+                    Err(err) => app.push_toast(err, ToastKind::Error),
+                }
+            }
+        }
         CodexHistoryMsg::Saved {
             request_id,
             enabled,

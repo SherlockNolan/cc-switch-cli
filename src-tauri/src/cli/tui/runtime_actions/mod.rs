@@ -1105,7 +1105,9 @@ pub(crate) fn handle_action(
         Action::SetPreserveCodexOfficialAuth { enabled } => {
             settings::set_preserve_codex_official_auth(&mut ctx, enabled)
         }
-        Action::SetCodexUnifiedSessionHistory { .. } => Err(AppError::Message(
+        Action::SetCodexUnifiedSessionHistory { .. }
+        | Action::CodexStopProcesses { .. }
+        | Action::CodexCopyHistory(_) => Err(AppError::Message(
             "Codex history settings bypassed the background worker".to_string(),
         )),
         Action::SetProxyEnabled { enabled } => settings::set_proxy_enabled(&mut ctx, enabled),

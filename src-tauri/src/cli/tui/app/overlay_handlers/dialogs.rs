@@ -77,6 +77,31 @@ impl App {
             return None;
         };
         let confirm = confirm.clone();
+        match confirm.action {
+            ConfirmAction::CodexStopProcesses(history) => {
+                let stop = match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => true,
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
+                        false
+                    }
+                    _ => return Some(Action::None),
+                };
+                self.close_overlay();
+                return Some(Action::CodexStopProcesses { history, stop });
+            }
+            ConfirmAction::CodexCopyHistory(history) => {
+                let action = match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => Action::CodexCopyHistory(history),
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
+                        Action::None
+                    }
+                    _ => return Some(Action::None),
+                };
+                self.close_overlay();
+                return Some(action);
+            }
+            _ => {}
+        }
         if let ConfirmAction::ClaudeEditorConflict { submit, content } = confirm.action {
             use crate::services::provider::claude_editor::ConflictPolicy;
             let policy = match key.code {
@@ -198,7 +223,9 @@ impl App {
                             selected: *selected,
                         }
                     }
-                    ConfirmAction::ProviderApiFormatProxyNotice => Action::None,
+                    ConfirmAction::ProviderApiFormatProxyNotice
+                    | ConfirmAction::CodexStopProcesses(_)
+                    | ConfirmAction::CodexCopyHistory(_) => Action::None,
                     ConfirmAction::CommonConfigNotice => Action::ConfirmCommonConfigNotice,
                     ConfirmAction::UsageQueryNotice => Action::ConfirmUsageQueryNotice,
                     ConfirmAction::RebuildCodexUsage => Action::UsageRebuildCodex,

@@ -1,5 +1,5 @@
 use clap::{Subcommand, ValueEnum};
-use std::{collections::HashSet, path::PathBuf};
+use std::{collections::HashSet, io::IsTerminal, path::PathBuf};
 
 use super::{provider_inspect, provider_usage_query};
 use crate::app_config::AppType;
@@ -1050,8 +1050,12 @@ fn switch_provider(
     let (resolved_id, provider) = resolve_provider_for_switch(&providers, id)?;
     let id = resolved_id.as_str();
 
-    // 执行切换（upstream parity：干净写入，无冲突提示）
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let history = interactive
+        .then(|| crate::cli::codex_switch::HistoryCopy::before_switch(&state, &app_type, id))
+        .flatten();
     ProviderService::switch(&state, app_type.clone(), id)?;
+    let history = history.map(crate::cli::codex_switch::HistoryCopy::after_switch);
     if let Err(err) =
         crate::claude_plugin::sync_claude_plugin_on_provider_switch(&app_type, &provider)
     {
@@ -1076,7 +1080,36 @@ fn switch_provider(
             warning(&texts::live_sync_skipped_uninitialized_warning(&app_str))
         );
     }
-    println!("\n{}", info(texts::restart_note()));
+    if let Some(history) = history {
+        use crate::cli::codex_switch;
+        if Confirm::new(codex_switch::stop_prompt())
+            .with_default(false)
+            .prompt()
+            .unwrap_or(false)
+        {
+            match codex_switch::stop_processes() {
+                Ok(message) => println!("{}", info(message)),
+                Err(error) => eprintln!("{}", warning(&error)),
+            }
+        }
+        if Confirm::new(codex_switch::copy_prompt())
+            .with_default(false)
+            .prompt()
+            .unwrap_or(false)
+        {
+            println!(
+                "{}",
+                info(crate::t!("Copying Codex history…", "正在复制 Codex 历史…"))
+            );
+            match history.run(&state) {
+                Ok(outcome) if outcome.failed == 0 => println!("{}", success(&outcome.summary())),
+                Ok(outcome) => eprintln!("{}", warning(&outcome.summary())),
+                Err(error) => eprintln!("{}", warning(&error)),
+            }
+        }
+    } else {
+        println!("\n{}", info(texts::restart_note()));
+    }
 
     Ok(())
 }

@@ -1,3 +1,4 @@
+use crate::cli::codex_switch::{self, HistoryCopy};
 use crate::cli::i18n::texts;
 use crate::cli::tui::form::ClaudeApiFormat;
 use crate::error::AppError;
@@ -135,7 +136,9 @@ fn do_switch(
         .iter()
         .find(|row| row.id == id)
         .map(|row| row.provider.clone());
+    let history = HistoryCopy::before_switch(&state, &ctx.app.app_type, &id);
     ProviderService::switch(&state, ctx.app.app_type.clone(), &id)?;
+    let history = history.map(HistoryCopy::after_switch);
     if let Some(provider) = switched_provider.as_ref() {
         if let Err(err) =
             crate::claude_plugin::sync_claude_plugin_on_provider_switch(&ctx.app.app_type, provider)
@@ -157,6 +160,20 @@ fn do_switch(
     let mut proxy_overlay = switched_provider.as_ref().and_then(|provider| {
         provider_switch_proxy_notice_overlay(&ctx.app.app_type, provider, proxy_ready)
     });
+    if let Some(history) = history {
+        let message = match proxy_overlay {
+            Some(Overlay::Confirm(notice)) => {
+                format!("{}\n\n{}", notice.message, codex_switch::stop_prompt())
+            }
+            _ => codex_switch::stop_prompt().to_owned(),
+        };
+        ctx.app.overlay = Overlay::Confirm(ConfirmOverlay {
+            title: crate::t!("Close Codex processes", "关闭 Codex 进程").into(),
+            message,
+            action: ConfirmAction::CodexStopProcesses(history),
+        });
+        return Ok(());
+    }
     let restart_notice_in_overlay =
         append_codex_restart_notice_to_proxy_overlay(&ctx.app.app_type, &mut proxy_overlay);
     ctx.app.overlay = proxy_overlay.unwrap_or(Overlay::None);
@@ -843,7 +860,9 @@ mod tests {
         let temp_home = TempDir::new().expect("create temp home");
         let env = EnvGuard::set_home(temp_home.path());
 
-        seed_codex_live_files(config_text, auth)?;
+        if config_text.is_some() || auth.is_some() {
+            seed_codex_live_files(config_text, auth)?;
+        }
 
         codex_test_config(current_id).save()?;
 
@@ -1389,7 +1408,7 @@ mod tests {
 
     #[test]
     #[serial(home_settings)]
-    fn codex_provider_switch_shows_restart_toast_when_live_sync_succeeds() {
+    fn codex_provider_switch_prompts_to_close_processes_after_live_sync() {
         let fixture = run_codex_switch(
             "old-provider",
             Some(MATCHING_CODEX_LIVE_CONFIG),
@@ -1399,10 +1418,11 @@ mod tests {
 
         assert_eq!(fixture.data.providers.current_id, "new-provider");
         assert!(matches!(
-            fixture.app.toast.as_ref(),
-            Some(toast)
-                if toast.kind == ToastKind::Success
-                    && toast.message == texts::tui_codex_provider_switched_restart_notice()
+            fixture.app.overlay,
+            Overlay::Confirm(ConfirmOverlay {
+                action: ConfirmAction::CodexStopProcesses(_),
+                ..
+            })
         ));
     }
 
@@ -1422,12 +1442,18 @@ mod tests {
 
     #[test]
     #[serial(home_settings)]
-    fn provider_switch_overwrites_existing_codex_settings_without_prompt() {
+    fn provider_switch_overwrites_existing_codex_settings_before_confirmations() {
         let fixture = run_codex_switch("", Some(MATCHING_CODEX_LIVE_CONFIG), None)
             .expect("switch should succeed");
 
         assert_eq!(fixture.data.providers.current_id, "new-provider");
-        assert!(matches!(fixture.app.overlay, Overlay::None));
+        assert!(matches!(
+            fixture.app.overlay,
+            Overlay::Confirm(ConfirmOverlay {
+                action: ConfirmAction::CodexStopProcesses(_),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1450,7 +1476,13 @@ mod tests {
         .expect("switch should succeed");
 
         assert_eq!(fixture.data.providers.current_id, "new-provider");
-        assert!(matches!(fixture.app.overlay, Overlay::None));
+        assert!(matches!(
+            fixture.app.overlay,
+            Overlay::Confirm(ConfirmOverlay {
+                action: ConfirmAction::CodexStopProcesses(_),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1725,7 +1757,13 @@ mod tests {
             .expect("switch should succeed");
 
         assert_eq!(fixture.data.providers.current_id, "new-provider");
-        assert!(matches!(fixture.app.overlay, Overlay::None));
+        assert!(matches!(
+            fixture.app.overlay,
+            Overlay::Confirm(ConfirmOverlay {
+                action: ConfirmAction::CodexStopProcesses(_),
+                ..
+            })
+        ));
     }
 
     #[test]

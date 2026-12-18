@@ -739,14 +739,24 @@ pub(crate) struct ProxySystem {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct CodexHistoryReq {
-    pub(crate) request_id: u64,
-    pub(crate) enabled: bool,
-    pub(crate) migrate_existing: bool,
-    pub(crate) restore_after_disable: bool,
+pub(crate) enum CodexHistoryReq {
+    SetUnifiedHistory {
+        request_id: u64,
+        enabled: bool,
+        migrate_existing: bool,
+        restore_after_disable: bool,
+    },
+    Copy {
+        request_id: u64,
+        history: crate::cli::codex_switch::HistoryCopy,
+    },
 }
 
 pub(crate) enum CodexHistoryMsg {
+    Copied {
+        request_id: u64,
+        result: Result<crate::cli::codex_switch::CopyOutcome, String>,
+    },
     Saved {
         request_id: u64,
         enabled: bool,

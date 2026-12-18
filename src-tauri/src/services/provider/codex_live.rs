@@ -213,12 +213,7 @@ pub(crate) fn prepare(
         Route::Official if crate::settings::unify_codex_session_history() => {
             RouteWrite::OfficialMirror
         }
-        Route::Official => RouteWrite::Official {
-            dormant_base_url: format!(
-                "http://127.0.0.1:{}/v1",
-                crate::proxy::types::ProxyConfig::default().listen_port
-            ),
-        },
+        Route::Official => RouteWrite::Official,
         Route::Custom { mut table, auth } => {
             table.insert(
                 "requires_openai_auth",

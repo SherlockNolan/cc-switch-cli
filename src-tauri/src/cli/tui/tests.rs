@@ -38,11 +38,15 @@ fn codex_history_action_is_forwarded_to_the_dedicated_worker() {
     );
 
     assert!(matches!(action, Action::None));
-    let req = rx.recv().expect("worker request");
-    assert_eq!(tracker.active, Some(req.request_id));
-    assert!(!req.enabled);
-    assert!(!req.migrate_existing);
-    assert!(req.restore_after_disable);
+    assert!(matches!(
+        rx.recv().expect("worker request"),
+        CodexHistoryReq::SetUnifiedHistory {
+            request_id,
+            enabled: false,
+            migrate_existing: false,
+            restore_after_disable: true,
+        } if tracker.active == Some(request_id)
+    ));
 }
 
 fn pending_snapshot_app_data(request_id: u64) -> PendingAppDataLoad {
