@@ -78,16 +78,16 @@ impl App {
         };
         let confirm = confirm.clone();
         match confirm.action {
-            ConfirmAction::CodexStopProcesses(history) => {
-                let stop = match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => true,
+            ConfirmAction::CodexStopProcesses(id) => {
+                let action = match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => Action::CodexStopProcesses { id },
                     KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
-                        false
+                        Action::None
                     }
                     _ => return Some(Action::None),
                 };
                 self.close_overlay();
-                return Some(Action::CodexStopProcesses { history, stop });
+                return Some(action);
             }
             ConfirmAction::CodexCopyHistory(history) => {
                 let action = match key.code {

@@ -41,6 +41,7 @@ pub(crate) fn add_form_key_items(
                         ProviderAddField::ClaudeModelConfig
                         | ProviderAddField::ClaudeQuickConfig
                         | ProviderAddField::CodexQuickConfig
+                        | ProviderAddField::CodexAuthJson
                         | ProviderAddField::CodexOAuthAccount
                         | ProviderAddField::CodexLocalRouting
                         | ProviderAddField::LocalProxySettings

@@ -102,6 +102,26 @@ pub(super) fn switch(ctx: &mut RuntimeActionContext<'_>, id: String) -> Result<(
     // Upstream parity: provider switch is a clean write; no live-conflict
     // preview/overlay is surfaced.
     let state = load_state()?;
+    if codex_switch::needs_restart(&state, &ctx.app.app_type)? {
+        ctx.app.overlay = Overlay::Confirm(ConfirmOverlay {
+            title: crate::t!("Close Codex before switching", "切换前关闭 Codex").into(),
+            message: codex_switch::stop_prompt().into(),
+            action: ConfirmAction::CodexStopProcesses(id),
+        });
+        return Ok(());
+    }
+    do_switch(ctx, state, id)
+}
+
+pub(super) fn switch_after_codex_stop(
+    ctx: &mut RuntimeActionContext<'_>,
+    id: String,
+) -> Result<(), AppError> {
+    let state = load_state()?;
+    if codex_switch::needs_restart(&state, &ctx.app.app_type)? {
+        let message = codex_switch::stop_processes().map_err(AppError::Message)?;
+        ctx.app.push_toast(message, ToastKind::Info);
+    }
     do_switch(ctx, state, id)
 }
 
@@ -137,7 +157,7 @@ fn do_switch(
         .find(|row| row.id == id)
         .map(|row| row.provider.clone());
     let history = HistoryCopy::before_switch(&state, &ctx.app.app_type, &id);
-    ProviderService::switch(&state, ctx.app.app_type.clone(), &id)?;
+    codex_switch::switch_provider(&state, ctx.app.app_type.clone(), &id)?;
     let history = history.map(HistoryCopy::after_switch);
     if let Some(provider) = switched_provider.as_ref() {
         if let Err(err) =
@@ -163,14 +183,14 @@ fn do_switch(
     if let Some(history) = history {
         let message = match proxy_overlay {
             Some(Overlay::Confirm(notice)) => {
-                format!("{}\n\n{}", notice.message, codex_switch::stop_prompt())
+                format!("{}\n\n{}", notice.message, codex_switch::copy_prompt())
             }
-            _ => codex_switch::stop_prompt().to_owned(),
+            _ => codex_switch::copy_prompt().to_owned(),
         };
         ctx.app.overlay = Overlay::Confirm(ConfirmOverlay {
-            title: crate::t!("Close Codex processes", "关闭 Codex 进程").into(),
+            title: crate::t!("Copy Codex history", "同步 Codex 聊天历史").into(),
             message,
-            action: ConfirmAction::CodexStopProcesses(history),
+            action: ConfirmAction::CodexCopyHistory(history),
         });
         return Ok(());
     }
@@ -1408,7 +1428,7 @@ mod tests {
 
     #[test]
     #[serial(home_settings)]
-    fn codex_provider_switch_prompts_to_close_processes_after_live_sync() {
+    fn codex_provider_switch_can_copy_history_after_live_sync() {
         let fixture = run_codex_switch(
             "old-provider",
             Some(MATCHING_CODEX_LIVE_CONFIG),
@@ -1420,7 +1440,7 @@ mod tests {
         assert!(matches!(
             fixture.app.overlay,
             Overlay::Confirm(ConfirmOverlay {
-                action: ConfirmAction::CodexStopProcesses(_),
+                action: ConfirmAction::CodexCopyHistory(_),
                 ..
             })
         ));
@@ -1442,7 +1462,7 @@ mod tests {
 
     #[test]
     #[serial(home_settings)]
-    fn provider_switch_overwrites_existing_codex_settings_before_confirmations() {
+    fn provider_switch_overwrites_existing_codex_settings_before_copy_prompt() {
         let fixture = run_codex_switch("", Some(MATCHING_CODEX_LIVE_CONFIG), None)
             .expect("switch should succeed");
 
@@ -1450,7 +1470,7 @@ mod tests {
         assert!(matches!(
             fixture.app.overlay,
             Overlay::Confirm(ConfirmOverlay {
-                action: ConfirmAction::CodexStopProcesses(_),
+                action: ConfirmAction::CodexCopyHistory(_),
                 ..
             })
         ));
@@ -1479,7 +1499,7 @@ mod tests {
         assert!(matches!(
             fixture.app.overlay,
             Overlay::Confirm(ConfirmOverlay {
-                action: ConfirmAction::CodexStopProcesses(_),
+                action: ConfirmAction::CodexCopyHistory(_),
                 ..
             })
         ));
@@ -1760,7 +1780,7 @@ mod tests {
         assert!(matches!(
             fixture.app.overlay,
             Overlay::Confirm(ConfirmOverlay {
-                action: ConfirmAction::CodexStopProcesses(_),
+                action: ConfirmAction::CodexCopyHistory(_),
                 ..
             })
         ));

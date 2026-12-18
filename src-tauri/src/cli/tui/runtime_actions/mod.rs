@@ -931,6 +931,7 @@ pub(crate) fn handle_action(
         }
         Action::EditorSubmit { submit, content } => editor::submit(&mut ctx, submit, content),
         Action::ProviderSwitch { id } => providers::switch(&mut ctx, id),
+        Action::CodexStopProcesses { id } => providers::switch_after_codex_stop(&mut ctx, id),
         Action::ProviderRemoveFromConfig { id } => providers::remove_from_config(&mut ctx, id),
         Action::ProviderSetDefaultModel {
             provider_id,
@@ -1105,11 +1106,9 @@ pub(crate) fn handle_action(
         Action::SetPreserveCodexOfficialAuth { enabled } => {
             settings::set_preserve_codex_official_auth(&mut ctx, enabled)
         }
-        Action::SetCodexUnifiedSessionHistory { .. }
-        | Action::CodexStopProcesses { .. }
-        | Action::CodexCopyHistory(_) => Err(AppError::Message(
-            "Codex history settings bypassed the background worker".to_string(),
-        )),
+        Action::SetCodexUnifiedSessionHistory { .. } | Action::CodexCopyHistory(_) => Err(
+            AppError::Message("Codex history settings bypassed the background worker".to_string()),
+        ),
         Action::SetProxyEnabled { enabled } => settings::set_proxy_enabled(&mut ctx, enabled),
         Action::SetProxyListenAddress { address } => {
             settings::set_proxy_listen_address(&mut ctx, address)

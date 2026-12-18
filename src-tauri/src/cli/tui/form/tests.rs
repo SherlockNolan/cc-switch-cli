@@ -147,6 +147,7 @@ fn provider_add_form_template_labels_follow_explicit_support_matrix() {
         vec![
             "Custom",
             "OpenAI Official",
+            "Auth JSON only",
             "88API",
             "APIMart",
             "Cubence",

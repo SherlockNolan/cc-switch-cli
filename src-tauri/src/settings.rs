@@ -593,7 +593,7 @@ pub struct AppSettings {
     pub unify_codex_session_history: bool,
     /// User opted in to migrate existing official sessions ("openai" bucket)
     /// into the shared bucket. Persisted so a failed migration retries at startup;
-    /// cleared when the toggle turns off.
+    /// an explicit false records that the user declined automatic migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unify_codex_migrate_existing: Option<bool>,
     /// CLI-only: keep importing local session logs in the background while the
@@ -1024,12 +1024,6 @@ pub fn clear_codex_official_history_unify_migration() -> Result<(), AppError> {
 
 pub fn unify_codex_migrate_existing_requested() -> bool {
     get_settings().unify_codex_migrate_existing.unwrap_or(false)
-}
-
-pub fn clear_codex_unify_migrate_existing() -> Result<(), AppError> {
-    mutate_settings(|settings| {
-        settings.unify_codex_migrate_existing = None;
-    })
 }
 
 pub fn get_preferred_terminal() -> Option<String> {

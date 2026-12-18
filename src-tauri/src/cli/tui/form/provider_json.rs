@@ -234,6 +234,9 @@ impl ProviderAddFormState {
     }
 
     fn effective_official_codex_config_text(&self) -> String {
+        if self.is_codex_auth_json_only() {
+            return String::new();
+        }
         let existing_config = self.existing_codex_config_text();
         let mut config = crate::codex_config::strip_codex_provider_config_text(existing_config)
             .map_err(|_| ())
@@ -419,7 +422,9 @@ impl ProviderAddFormState {
                     let auth_value = settings_obj
                         .entry("auth".to_string())
                         .or_insert_with(|| json!({}));
-                    if self.codex_oauth_account_id.is_some() || !auth_value.is_object() {
+                    if (!self.is_codex_auth_json_only() && self.codex_oauth_account_id.is_some())
+                        || !auth_value.is_object()
+                    {
                         *auth_value = json!({});
                     }
                     settings_obj.remove("modelCatalog");
@@ -1146,7 +1151,9 @@ impl ProviderAddFormState {
         }
 
         if is_codex_oauth
-            || (self.is_codex_official_provider() && self.codex_oauth_account_id.is_some())
+            || (self.is_codex_official_provider()
+                && !self.is_codex_auth_json_only()
+                && self.codex_oauth_account_id.is_some())
         {
             meta_obj.insert("providerType".to_string(), json!("codex_oauth"));
             meta_obj.insert(

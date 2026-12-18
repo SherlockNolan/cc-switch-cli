@@ -33,6 +33,7 @@ pub enum ProviderAddTemplate {
     ClaudeOfficial,
     CodexOauth,
     OpenaiOfficial,
+    CodexAuthJson,
     GoogleOauth,
     #[value(name = "88api")]
     Api88,
@@ -57,6 +58,7 @@ impl ProviderAddTemplate {
             Self::ClaudeOfficial => "claude-official",
             Self::CodexOauth => "codex-oauth",
             Self::OpenaiOfficial => "openai-official",
+            Self::CodexAuthJson => "codex-auth-json",
             Self::GoogleOauth => "google-oauth",
             Self::Claudeapi => "claudeapi",
             Self::Packycode => "packycode",
@@ -207,6 +209,10 @@ pub fn provider_add_template_choices(app_type: &AppType) -> Vec<ProviderAddTempl
             ProviderAddTemplateChoice {
                 template: ProviderAddTemplate::OpenaiOfficial,
                 label: "OpenAI Official",
+            },
+            ProviderAddTemplateChoice {
+                template: ProviderAddTemplate::CodexAuthJson,
+                label: "Auth JSON only",
             },
         ],
         AppType::Gemini => vec![
@@ -365,6 +371,7 @@ fn template_default_name(template: ProviderAddTemplate) -> Result<&'static str, 
         ProviderAddTemplate::ClaudeOfficial => "Claude Official",
         ProviderAddTemplate::CodexOauth => "Codex",
         ProviderAddTemplate::OpenaiOfficial => "OpenAI Official",
+        ProviderAddTemplate::CodexAuthJson => "Auth JSON only",
         ProviderAddTemplate::GoogleOauth => "Google OAuth",
         ProviderAddTemplate::Deepseek => "DeepSeek",
         ProviderAddTemplate::Claudeapi
@@ -389,7 +396,9 @@ fn template_default_website_url(template: ProviderAddTemplate) -> Option<&'stati
     match template {
         ProviderAddTemplate::ClaudeOfficial => Some("https://www.anthropic.com/claude-code"),
         ProviderAddTemplate::CodexOauth => Some("https://openai.com/chatgpt/pricing"),
-        ProviderAddTemplate::OpenaiOfficial => Some("https://chatgpt.com/codex"),
+        ProviderAddTemplate::OpenaiOfficial | ProviderAddTemplate::CodexAuthJson => {
+            Some("https://chatgpt.com/codex")
+        }
         ProviderAddTemplate::GoogleOauth => Some("https://ai.google.dev"),
         ProviderAddTemplate::Deepseek => Some("https://platform.deepseek.com"),
         ProviderAddTemplate::Claudeapi
@@ -413,6 +422,7 @@ fn template_default_category(template: ProviderAddTemplate) -> Option<&'static s
         ProviderAddTemplate::Api88 => Some("aggregator"),
         ProviderAddTemplate::ClaudeOfficial
         | ProviderAddTemplate::OpenaiOfficial
+        | ProviderAddTemplate::CodexAuthJson
         | ProviderAddTemplate::GoogleOauth => Some("official"),
         ProviderAddTemplate::Deepseek => Some("cn_official"),
         ProviderAddTemplate::Runapi
@@ -449,6 +459,11 @@ fn template_default_meta(
         }),
         ProviderAddTemplate::OpenaiOfficial => Some(ProviderMeta {
             codex_official: Some(true),
+            ..Default::default()
+        }),
+        ProviderAddTemplate::CodexAuthJson => Some(ProviderMeta {
+            codex_official: Some(true),
+            provider_type: Some(crate::codex_config::CODEX_AUTH_JSON_ONLY_PROVIDER_TYPE.into()),
             ..Default::default()
         }),
         ProviderAddTemplate::Deepseek => Some(ProviderMeta {
@@ -501,6 +516,7 @@ fn template_default_icon(template: ProviderAddTemplate) -> Option<&'static str> 
         | ProviderAddTemplate::ClaudeOfficial
         | ProviderAddTemplate::CodexOauth
         | ProviderAddTemplate::OpenaiOfficial
+        | ProviderAddTemplate::CodexAuthJson
         | ProviderAddTemplate::GoogleOauth
         | ProviderAddTemplate::Claudeapi
         | ProviderAddTemplate::Packycode
@@ -520,6 +536,7 @@ fn template_default_icon_color(template: ProviderAddTemplate) -> Option<&'static
         | ProviderAddTemplate::ClaudeOfficial
         | ProviderAddTemplate::CodexOauth
         | ProviderAddTemplate::OpenaiOfficial
+        | ProviderAddTemplate::CodexAuthJson
         | ProviderAddTemplate::GoogleOauth
         | ProviderAddTemplate::Claudeapi
         | ProviderAddTemplate::Packycode
@@ -550,6 +567,7 @@ fn build_provider_template_settings_config(
             }
         })),
         ProviderAddTemplate::OpenaiOfficial => build_codex_official_settings_config(None),
+        ProviderAddTemplate::CodexAuthJson => Ok(json!({ "auth": {}, "config": "" })),
         ProviderAddTemplate::Deepseek => Ok(build_codex_deepseek_settings_config()),
         ProviderAddTemplate::GoogleOauth => Ok(if matches!(app_type, AppType::Agy) {
             json!({})
@@ -1240,6 +1258,7 @@ requires_openai_auth = true
             vec![
                 "Custom",
                 "OpenAI Official",
+                "Auth JSON only",
                 "* 88API",
                 "* APIMart",
                 "* Cubence",

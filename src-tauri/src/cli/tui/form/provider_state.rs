@@ -521,7 +521,9 @@ impl ProviderAddFormState {
                 }
             }
             AppType::Codex => {
-                if self.is_codex_official_provider() {
+                if self.is_codex_auth_json_only() {
+                    fields.push(ProviderAddField::CodexAuthJson);
+                } else if self.is_codex_official_provider() {
                     fields.push(ProviderAddField::CodexOAuthAccount);
                 } else {
                     fields.push(ProviderAddField::CodexBaseUrl);
@@ -767,7 +769,8 @@ impl ProviderAddFormState {
             ProviderAddField::HermesApiKey => Some(&self.hermes_api_key),
             ProviderAddField::HermesBaseUrl => Some(&self.hermes_base_url),
             ProviderAddField::HermesRateLimitDelay => Some(&self.hermes_rate_limit_delay),
-            ProviderAddField::CodexOAuthAccount
+            ProviderAddField::CodexAuthJson
+            | ProviderAddField::CodexOAuthAccount
             | ProviderAddField::CodexFastMode
             | ProviderAddField::CodexAnthropicApiKeyField
             | ProviderAddField::CodexImpersonateClaudeCode
@@ -842,7 +845,8 @@ impl ProviderAddFormState {
             ProviderAddField::HermesApiKey => Some(&mut self.hermes_api_key),
             ProviderAddField::HermesBaseUrl => Some(&mut self.hermes_base_url),
             ProviderAddField::HermesRateLimitDelay => Some(&mut self.hermes_rate_limit_delay),
-            ProviderAddField::CodexOAuthAccount
+            ProviderAddField::CodexAuthJson
+            | ProviderAddField::CodexOAuthAccount
             | ProviderAddField::CodexFastMode
             | ProviderAddField::CodexAnthropicApiKeyField
             | ProviderAddField::CodexImpersonateClaudeCode
@@ -2665,6 +2669,15 @@ impl ProviderAddFormState {
             .is_some_and(|value| value.eq_ignore_ascii_case("official"))
     }
 
+    pub(crate) fn is_codex_auth_json_only(&self) -> bool {
+        matches!(self.app_type, AppType::Codex)
+            && self
+                .extra
+                .pointer("/meta/providerType")
+                .and_then(Value::as_str)
+                == Some(crate::codex_config::CODEX_AUTH_JSON_ONLY_PROVIDER_TYPE)
+    }
+
     pub fn is_codex_official_provider(&self) -> bool {
         if !matches!(self.app_type, AppType::Codex) {
             return false;
@@ -2690,7 +2703,7 @@ impl ProviderAddFormState {
 
         let name_flag = passive_trimmed_eq_ignore_ascii_case(&self.name.value, "OpenAI Official");
 
-        meta_flag || category_flag || website_flag || name_flag
+        self.is_codex_auth_json_only() || meta_flag || category_flag || website_flag || name_flag
     }
 
     pub fn codex_local_routing_enabled(&self) -> bool {

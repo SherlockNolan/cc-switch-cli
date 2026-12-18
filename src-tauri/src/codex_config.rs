@@ -3584,6 +3584,20 @@ pub fn codex_auth_has_openai_account_material(auth: &Value) -> bool {
     }
 }
 
+pub(crate) const CODEX_AUTH_JSON_ONLY_PROVIDER_TYPE: &str = "codex_auth_json";
+
+pub(crate) fn validate_codex_auth_json_profile(auth: &Value) -> Result<(), AppError> {
+    if codex_auth_has_openai_account_material(auth) {
+        Ok(())
+    } else {
+        Err(AppError::localized(
+            "provider.codex.auth_json_only.missing_credentials",
+            "请填写包含 Codex 登录凭据的 auth.json",
+            "Provide an auth.json containing Codex login credentials",
+        ))
+    }
+}
+
 /// Where Codex keeps CLI auth, per the top-level `cli_auth_credentials_store`
 /// key (`codex-rs/config/src/types.rs`, serde lowercase; unset = `file`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

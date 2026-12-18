@@ -215,11 +215,17 @@ impl Provider {
         self.provider_type() == Some("codex_oauth")
     }
 
+    pub fn is_codex_auth_json_only(&self) -> bool {
+        self.provider_type() == Some(crate::codex_config::CODEX_AUTH_JSON_ONLY_PROVIDER_TYPE)
+    }
+
     pub fn is_codex_official(&self) -> bool {
-        self.meta
-            .as_ref()
-            .and_then(|meta| meta.codex_official)
-            .unwrap_or(false)
+        self.is_codex_auth_json_only()
+            || self
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.codex_official)
+                .unwrap_or(false)
             || self
                 .category
                 .as_deref()

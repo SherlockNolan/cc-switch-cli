@@ -11,7 +11,8 @@ use crate::codex_state_db::codex_state_db_paths;
 #[cfg(test)]
 use crate::codex_state_db::CODEX_STATE_DB_FILENAME;
 use crate::config::{
-    atomic_write, copy_file, create_managed_config_parent_dirs, get_app_config_dir,
+    atomic_write, atomic_write_private, copy_file, create_managed_config_parent_dirs,
+    get_app_config_dir,
 };
 use crate::database::{is_official_seed_id, run_sqlite_backup_to_completion, Database};
 use crate::error::AppError;
@@ -21,11 +22,13 @@ use crate::settings::{
 };
 use chrono::{Local, Utc};
 use rusqlite::{backup::Backup, params_from_iter, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use toml_edit::DocumentMut;
@@ -36,6 +39,8 @@ const OFFICIAL_UNIFY_MIGRATION_NAME: &str = "codex-official-history-unify-v1";
 const OFFICIAL_UNIFY_RESTORE_BACKUP_NAME: &str = "codex-official-history-unify-restore-v1";
 /// SQLite 变量上限保守值，IN 列表按此分块。
 const STATE_DB_ID_CHUNK: usize = 500;
+const CODEX_HISTORY_BACKUP_RETAIN: usize = 6;
+const RESTORE_INDEX: &str = "restore-index.json";
 
 /// 串行化官方历史的迁移与还原：开启迁移和关闭还原可能先后触发，
 /// 需要避免对同一批 jsonl / state DB 双向并发改写。
@@ -195,6 +200,18 @@ pub fn maybe_migrate_codex_provider_template_bucket(
 /// 统一会话开关的存量迁移：把官方会话（内建 "openai" 桶）迁入共享 "custom" 桶。
 pub fn maybe_migrate_codex_official_history_to_unified_bucket(
 ) -> Result<CodexHistoryProviderBucketMigrationOutcome, AppError> {
+    migrate_codex_official_history(false)
+}
+
+/// Also reconcile history imported or created since the last migration.
+pub(crate) fn reconcile_codex_history_on_switch(
+) -> Result<CodexHistoryProviderBucketMigrationOutcome, AppError> {
+    migrate_codex_official_history(true)
+}
+
+fn migrate_codex_official_history(
+    switching: bool,
+) -> Result<CodexHistoryProviderBucketMigrationOutcome, AppError> {
     if !crate::settings::unify_codex_session_history() {
         return Ok(CodexHistoryProviderBucketMigrationOutcome {
             skipped_reason: Some("unify_toggle_off".to_string()),
@@ -211,7 +228,9 @@ pub fn maybe_migrate_codex_official_history_to_unified_bucket(
     let _op_guard = lock_codex_official_history_op();
     let codex_dir = get_codex_config_dir();
     let codex_dir_key = canonical_dir_string(&codex_dir);
-    if crate::settings::is_codex_official_history_unify_migrated_for_dir(&codex_dir_key) {
+    if !switching
+        && crate::settings::is_codex_official_history_unify_migrated_for_dir(&codex_dir_key)
+    {
         return Ok(CodexHistoryProviderBucketMigrationOutcome {
             skipped_reason: Some("already_migrated".to_string()),
             ..Default::default()
@@ -231,14 +250,56 @@ pub fn maybe_migrate_codex_official_history_to_unified_bucket(
         });
     }
 
-    let source_provider_ids: BTreeSet<String> =
-        std::iter::once(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID.to_string()).collect();
+    if crate::cli::codex_switch::has_running_codex(&codex_dir)? {
+        return Ok(CodexHistoryProviderBucketMigrationOutcome {
+            skipped_reason: Some("codex_running".to_string()),
+            ..Default::default()
+        });
+    }
+    let operation_lock_path = codex_dir.join(".cc-switch-history-copy.lock");
+    let operation_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&operation_lock_path)
+        .map_err(|error| AppError::io(&operation_lock_path, error))?;
+    operation_lock.try_lock().map_err(|error| {
+        AppError::Message(format!("Cannot lock Codex history for migration: {error}"))
+    })?;
+
+    let source_provider_ids = BTreeSet::from([
+        OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID.to_string(),
+        crate::live::project::codex::OFFICIAL_PROXY_ROUTE_ID.to_string(),
+    ]);
+    let _backup_lock = lock_codex_history_backups()?;
     let backup_root = migration_backup_root(OFFICIAL_UNIFY_MIGRATION_NAME);
-    let migrated_jsonl_files =
-        migrate_codex_jsonl_files(&codex_dir, &source_provider_ids, &backup_root)?;
-    let migrated_state_rows =
-        migrate_codex_state_dbs(&codex_dir, &source_provider_ids, &backup_root)?;
+    let result = (|| -> Result<_, AppError> {
+        let migrated_jsonl_files =
+            migrate_shared_rollouts(&codex_dir, &backup_root, &source_provider_ids)?;
+        let mut migrated_state_rows = 0;
+        for path in codex_state_db_paths(&codex_dir, &config_text) {
+            migrated_state_rows += migrate_codex_state_db_provider_bucket(
+                &path,
+                &codex_dir,
+                &source_provider_ids,
+                &backup_root,
+            )?;
+        }
+
+        Ok((migrated_jsonl_files, migrated_state_rows))
+    })();
     write_backup_generation_meta(&backup_root, &codex_dir_key)?;
+    let (migrated_jsonl_files, migrated_state_rows) = result?;
+    prune_codex_history_backups_best_effort(&backup_root);
+
+    if switching
+        && migrated_jsonl_files == 0
+        && migrated_state_rows == 0
+        && crate::settings::is_codex_official_history_unify_migrated_for_dir(&codex_dir_key)
+    {
+        return Ok(CodexHistoryProviderBucketMigrationOutcome::default());
+    }
 
     let outcome = CodexHistoryProviderBucketMigrationOutcome {
         source_provider_ids: source_provider_ids.into_iter().collect(),
@@ -331,13 +392,15 @@ pub fn has_codex_official_history_unify_backup() -> bool {
 }
 
 fn has_official_history_unify_backup_for_dir(ledger_parent: &Path, codex_dir_key: &str) -> bool {
-    let Ok(entries) = fs::read_dir(ledger_parent) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let generation = entry.path();
-        generation.is_dir() && backup_generation_matches_dir(&generation, codex_dir_key)
-    })
+    let indexed = read_restore_index(ledger_parent)
+        .is_ok_and(|index| index.contains_key(codex_dir_key) || index.contains_key(""));
+    indexed
+        || fs::read_dir(ledger_parent).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let generation = entry.path();
+                generation.is_dir() && backup_generation_matches_dir(&generation, codex_dir_key)
+            })
+        })
 }
 
 /// 关闭统一会话开关时的可选还原：按迁移备份账本，把当时迁入共享 custom 桶的
@@ -351,13 +414,17 @@ pub fn restore_codex_official_history_from_backups(
             ..Default::default()
         });
     }
+    let _backup_lock = lock_codex_history_backups()?;
     let config_text = read_codex_config_text().unwrap_or_default();
-    restore_codex_official_history_inner(
+    let backup_root = migration_backup_root(OFFICIAL_UNIFY_RESTORE_BACKUP_NAME);
+    let result = restore_codex_official_history_inner(
         &get_codex_config_dir(),
         &official_history_unify_backup_parent(),
-        &migration_backup_root(OFFICIAL_UNIFY_RESTORE_BACKUP_NAME),
+        &backup_root,
         &config_text,
-    )
+    )?;
+    prune_codex_history_backups_best_effort(&backup_root);
+    Ok(result)
 }
 
 fn restore_codex_official_history_inner(
@@ -376,13 +443,14 @@ fn restore_codex_official_history_inner(
         });
     }
 
-    let mut files = Vec::new();
-    collect_jsonl_files(&codex_dir.join("sessions"), &mut files, 0, 8);
-    collect_jsonl_files(&codex_dir.join("archived_sessions"), &mut files, 0, 4);
     let mut restored_jsonl_files = 0;
-    for file_path in files {
-        if rewrite_codex_session_file_lines(&file_path, codex_dir, restore_backup_root, |line| {
-            rewrite_codex_session_meta_line_for_restore(line, &official_session_ids)
+    for file_path in collect_codex_rollouts(codex_dir)? {
+        if rewrite_codex_rollout_header(&file_path, codex_dir, restore_backup_root, |header| {
+            rewrite_provider_header(header, |meta| {
+                (meta.get("model_provider")?.as_str()? == CC_SWITCH_CODEX_MODEL_PROVIDER_ID
+                    && official_session_ids.contains(meta.get("id")?.as_str()?))
+                .then_some(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID)
+            })
         })? {
             restored_jsonl_files += 1;
         }
@@ -412,63 +480,202 @@ fn restore_codex_official_history_inner(
     })
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct OfficialHistoryIds {
+    session_ids: BTreeSet<String>,
+    thread_ids: BTreeSet<String>,
+}
+
+type RestoreIndex = BTreeMap<String, OfficialHistoryIds>;
+
+fn lock_codex_history_backups() -> Result<File, AppError> {
+    let path = get_app_config_dir().join("backups/.codex-history.lock");
+    create_managed_config_parent_dirs(&path)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|error| AppError::io(&path, error))?;
+    file.try_lock().map_err(|error| {
+        AppError::Message(format!("Cannot lock Codex history backups: {error}"))
+    })?;
+    Ok(file)
+}
+
+fn read_restore_index(parent: &Path) -> Result<RestoreIndex, AppError> {
+    let path = parent.join(RESTORE_INDEX);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|source| AppError::Json {
+            path: path.display().to_string(),
+            source,
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RestoreIndex::new()),
+        Err(error) => Err(AppError::io(&path, error)),
+    }
+}
+
+fn prune_codex_history_backups_best_effort(current_backup: &Path) {
+    if let Err(err) = prune_codex_history_backups(current_backup) {
+        log::warn!("Could not prune Codex history backups: {err}");
+    }
+}
+
+fn prune_codex_history_backups(current_backup: &Path) -> Result<(), AppError> {
+    let migration_parent = official_history_unify_backup_parent();
+    let restore_parent = migration_parent.with_file_name(OFFICIAL_UNIFY_RESTORE_BACKUP_NAME);
+    let mut generations = codex_backup_generations(&migration_parent)?;
+    generations.extend(codex_backup_generations(&restore_parent)?);
+    let remove_count = generations
+        .len()
+        .saturating_sub(CODEX_HISTORY_BACKUP_RETAIN);
+    if remove_count == 0 {
+        return Ok(());
+    }
+    // Always keep the current operation's backup, even if the system clock moved.
+    generations
+        .sort_unstable_by(|a, b| (a.1 == current_backup, a).cmp(&(b.1 == current_backup, b)));
+    let expired = &generations[..remove_count];
+    let mut expired_migrations = expired
+        .iter()
+        .filter(|(_, path)| path.starts_with(&migration_parent))
+        .peekable();
+
+    // In-place backups are incremental. Keep their route-restore provenance
+    // even after the full snapshots age out.
+    if expired_migrations.peek().is_some() {
+        let mut index = read_restore_index(&migration_parent)?;
+        for (_, generation) in expired_migrations {
+            let key = backup_generation_dir_key(generation)?.unwrap_or_default();
+            collect_official_generation(generation, index.entry(key).or_default())?;
+        }
+        let bytes =
+            serde_json::to_vec(&index).map_err(|source| AppError::JsonSerialize { source })?;
+        let path = migration_parent.join(RESTORE_INDEX);
+        atomic_write_private(&path, &bytes)?;
+        File::open(&path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| AppError::io(&path, error))?;
+        #[cfg(unix)]
+        File::open(&migration_parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| AppError::io(&migration_parent, error))?;
+    }
+    for (_, generation) in expired {
+        crate::config::assert_safe_test_write_path(generation);
+        let resolved =
+            crate::config::resolve_managed_storage_path(generation)?.ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "Codex backup is outside the managed config: {}",
+                    generation.display()
+                ))
+            })?;
+        fs::remove_dir_all(&resolved).map_err(|error| AppError::io(&resolved, error))?;
+    }
+    Ok(())
+}
+
+fn codex_backup_generations(
+    parent: &Path,
+) -> Result<Vec<(chrono::NaiveDateTime, PathBuf)>, AppError> {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(AppError::io(parent, error)),
+    };
+    create_managed_config_parent_dirs(&parent.join(RESTORE_INDEX))?;
+    let mut generations = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| AppError::io(parent, error))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let timestamp = chrono::NaiveDateTime::parse_from_str(name, "%Y%m%d_%H%M%S_%f")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(name, "%Y%m%d_%H%M%S"));
+        if let Ok(timestamp) = timestamp {
+            if entry
+                .file_type()
+                .map_err(|error| AppError::io(entry.path(), error))?
+                .is_dir()
+            {
+                generations.push((timestamp, entry.path()));
+            }
+        }
+    }
+    Ok(generations)
+}
+
 fn collect_official_ledger(
     ledger_parent: &Path,
     codex_dir_key: &str,
-) -> Result<(HashSet<String>, BTreeSet<String>), AppError> {
-    let mut session_ids = HashSet::new();
-    let mut thread_ids = BTreeSet::new();
-    let entries = match fs::read_dir(ledger_parent) {
-        Ok(entries) => entries,
-        Err(_) => return Ok((session_ids, thread_ids)),
-    };
-    for entry in entries.flatten() {
-        let generation = entry.path();
-        if !generation.is_dir() {
-            continue;
-        }
-        if !backup_generation_matches_dir(&generation, codex_dir_key) {
-            continue;
-        }
-        let mut backup_files = Vec::new();
-        collect_jsonl_files(&generation.join("jsonl"), &mut backup_files, 0, 10);
-        for backup_file in backup_files {
-            collect_official_session_ids_from_backup(&backup_file, &mut session_ids);
-        }
-        let mut backup_dbs = Vec::new();
-        collect_files_with_extension(&generation.join("state"), "sqlite", &mut backup_dbs, 0, 4);
-        for backup_db in backup_dbs {
-            collect_official_thread_ids_from_backup(&backup_db, &mut thread_ids);
+) -> Result<(BTreeSet<String>, BTreeSet<String>), AppError> {
+    let mut index = read_restore_index(ledger_parent)?;
+    let mut ids = index.remove(codex_dir_key).unwrap_or_default();
+    if let Some(legacy) = index.remove("") {
+        ids.session_ids.extend(legacy.session_ids);
+        ids.thread_ids.extend(legacy.thread_ids);
+    }
+    if let Ok(entries) = fs::read_dir(ledger_parent) {
+        for entry in entries.flatten() {
+            let generation = entry.path();
+            if generation.is_dir() && backup_generation_matches_dir(&generation, codex_dir_key) {
+                collect_official_generation(&generation, &mut ids)?;
+            }
         }
     }
-    Ok((session_ids, thread_ids))
+    Ok((ids.session_ids, ids.thread_ids))
+}
+
+fn collect_official_generation(
+    generation: &Path,
+    ids: &mut OfficialHistoryIds,
+) -> Result<(), AppError> {
+    let mut files = Vec::new();
+    collect_rollout_files(&generation.join("jsonl"), &mut files, 10)?;
+    for path in files {
+        collect_official_session_ids_from_backup(&path, &mut ids.session_ids)?;
+    }
+    let mut dbs = Vec::new();
+    collect_files_with_extension(&generation.join("state"), "sqlite", &mut dbs, 4)?;
+    for path in dbs {
+        collect_official_thread_ids_from_backup(&path, &mut ids.thread_ids)?;
+    }
+    Ok(())
+}
+
+fn backup_generation_dir_key(generation: &Path) -> Result<Option<String>, AppError> {
+    let path = generation.join("meta.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AppError::io(&path, error)),
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|source| AppError::Json {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(value
+        .get("codexConfigDir")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
 }
 
 fn backup_generation_matches_dir(generation: &Path, codex_dir_key: &str) -> bool {
-    let Ok(text) = fs::read_to_string(generation.join("meta.json")) else {
-        return true;
-    };
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("codexConfigDir")
-                .and_then(Value::as_str)
-                .map(|dir| dir == codex_dir_key)
-        })
-        .unwrap_or(true)
+    backup_generation_dir_key(generation)
+        .is_ok_and(|key| key.is_none_or(|dir| dir == codex_dir_key))
 }
 
-fn collect_official_session_ids_from_backup(path: &Path, session_ids: &mut HashSet<String>) {
-    let Ok(content) = fs::read_to_string(path) else {
-        log::debug!("Failed to read unify backup file {}", path.display());
-        return;
-    };
-    for line in content.lines() {
+fn collect_official_session_ids_from_backup(
+    path: &Path,
+    session_ids: &mut BTreeSet<String>,
+) -> Result<(), AppError> {
+    let reader = open_rollout(path).map_err(|error| AppError::io(path, error))?;
+    for line in reader.lines() {
+        let line = line.map_err(|error| AppError::io(path, error))?;
         if !line.contains("\"session_meta\"") || !line.contains("\"model_provider\"") {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         if value.get("type").and_then(Value::as_str) != Some("session_meta") {
@@ -477,45 +684,51 @@ fn collect_official_session_ids_from_backup(path: &Path, session_ids: &mut HashS
         let Some(payload) = value.get("payload") else {
             continue;
         };
-        if payload.get("model_provider").and_then(Value::as_str)
-            != Some(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID)
-        {
+        if !matches!(
+            payload.get("model_provider").and_then(Value::as_str),
+            Some(
+                OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID
+                    | crate::live::project::codex::OFFICIAL_PROXY_ROUTE_ID
+            )
+        ) {
             continue;
         }
         if let Some(session_id) = payload.get("id").and_then(Value::as_str) {
             session_ids.insert(session_id.to_string());
         }
     }
+    Ok(())
 }
 
-fn collect_official_thread_ids_from_backup(db_path: &Path, thread_ids: &mut BTreeSet<String>) {
+fn collect_official_thread_ids_from_backup(
+    db_path: &Path,
+    thread_ids: &mut BTreeSet<String>,
+) -> Result<(), AppError> {
+    let db_error =
+        |error| AppError::Database(format!("Read Codex backup {}: {error}", db_path.display()));
     let conn =
-        match Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
-            Ok(conn) => conn,
-            Err(err) => {
-                log::debug!(
-                    "Failed to open unify backup state DB {}: {err}",
-                    db_path.display()
-                );
-                return;
-            }
-        };
-    let has_threads = Database::table_exists(&conn, "threads").unwrap_or(false)
-        && Database::has_column(&conn, "threads", "model_provider").unwrap_or(false);
-    if !has_threads {
-        return;
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(db_error)?;
+    if !Database::table_exists(&conn, "threads")?
+        || !Database::has_column(&conn, "threads", "model_provider")?
+    {
+        return Ok(());
     }
-    let Ok(mut stmt) = conn.prepare("SELECT id FROM threads WHERE model_provider = ?1") else {
-        return;
-    };
-    let Ok(rows) = stmt.query_map([OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID], |row| {
-        row.get::<_, String>(0)
-    }) else {
-        return;
-    };
-    for thread_id in rows.flatten() {
-        thread_ids.insert(thread_id);
+    let mut stmt = conn
+        .prepare("SELECT id FROM threads WHERE model_provider IN (?1, ?2)")
+        .map_err(db_error)?;
+    let rows = stmt
+        .query_map(
+            [
+                OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID,
+                crate::live::project::codex::OFFICIAL_PROXY_ROUTE_ID,
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(db_error)?;
+    for row in rows {
+        thread_ids.insert(row.map_err(db_error)?);
     }
+    Ok(())
 }
 
 fn collect_files_with_extension(
@@ -523,48 +736,25 @@ fn collect_files_with_extension(
     extension: &str,
     files: &mut Vec<PathBuf>,
     depth: u8,
-    max_depth: u8,
-) {
-    if depth > max_depth || !dir.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+) -> Result<(), AppError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AppError::io(dir, error)),
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| AppError::io(dir, error))?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_files_with_extension(&path, extension, files, depth + 1, max_depth);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+        let kind = entry
+            .file_type()
+            .map_err(|error| AppError::io(&path, error))?;
+        if kind.is_dir() && depth > 0 {
+            collect_files_with_extension(&path, extension, files, depth - 1)?;
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == extension) {
             files.push(path);
         }
     }
-}
-
-fn rewrite_codex_session_meta_line_for_restore(
-    line: &str,
-    official_session_ids: &HashSet<String>,
-) -> Option<String> {
-    if !line.contains("\"session_meta\"") || !line.contains("\"model_provider\"") {
-        return None;
-    }
-    let mut value: Value = serde_json::from_str(line).ok()?;
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return None;
-    }
-    let payload = value.get_mut("payload")?.as_object_mut()?;
-    if payload.get("model_provider")?.as_str()? != CC_SWITCH_CODEX_MODEL_PROVIDER_ID {
-        return None;
-    }
-    let session_id = payload.get("id")?.as_str()?;
-    if !official_session_ids.contains(session_id) {
-        return None;
-    }
-    payload.insert(
-        "model_provider".to_string(),
-        Value::String(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID.to_string()),
-    );
-    serde_json::to_string(&value).ok()
+    Ok(())
 }
 
 fn restore_codex_state_db_official_threads(
@@ -790,7 +980,7 @@ fn migration_backup_root(migration_name: &str) -> PathBuf {
     get_app_config_dir()
         .join("backups")
         .join(migration_name)
-        .join(Local::now().format("%Y%m%d_%H%M%S").to_string())
+        .join(Local::now().format("%Y%m%d_%H%M%S_%f").to_string())
 }
 
 fn is_known_cc_switch_legacy_codex_model_provider_id(provider_id: &str) -> bool {
@@ -1384,6 +1574,175 @@ fn collect_jsonl_files(dir: &Path, files: &mut Vec<PathBuf>, depth: u8, max_dept
     }
 }
 
+/// Codex can compress or move rollouts during startup. Re-scan on a rename so
+/// the SQLite update only runs after the replacement file has been visited.
+fn migrate_shared_rollouts(
+    codex_dir: &Path,
+    backup_root: &Path,
+    source_provider_ids: &BTreeSet<String>,
+) -> Result<usize, AppError> {
+    let mut migrated = 0;
+    for attempt in 0..=3 {
+        let mut moved = false;
+        for path in collect_codex_rollouts(codex_dir)? {
+            let result = rewrite_codex_rollout_header(&path, codex_dir, backup_root, |header| {
+                rewrite_provider_header(header, |meta| {
+                    source_provider_ids
+                        .contains(meta.get("model_provider")?.as_str()?)
+                        .then_some(CC_SWITCH_CODEX_MODEL_PROVIDER_ID)
+                })
+            });
+            match result {
+                Ok(changed) => migrated += usize::from(changed),
+                Err(_) if attempt < 3 && !path.exists() => moved = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if !moved {
+            return Ok(migrated);
+        }
+    }
+    unreachable!("last migration attempt returns a result")
+}
+
+fn collect_codex_rollouts(codex_dir: &Path) -> Result<Vec<PathBuf>, AppError> {
+    let mut files = Vec::new();
+    collect_rollout_files(&codex_dir.join("sessions"), &mut files, 8)?;
+    collect_rollout_files(&codex_dir.join("archived_sessions"), &mut files, 4)?;
+    Ok(files)
+}
+
+fn collect_rollout_files(dir: &Path, files: &mut Vec<PathBuf>, depth: u8) -> Result<(), AppError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AppError::io(dir, error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| AppError::io(dir, error))?;
+        let path = entry.path();
+        let kind = entry
+            .file_type()
+            .map_err(|error| AppError::io(&path, error))?;
+        if kind.is_dir() && depth > 0 {
+            collect_rollout_files(&path, files, depth - 1)?;
+        } else if kind.is_file()
+            && path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+            })
+        {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn compressed_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+fn open_rollout(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    if compressed_rollout(path) {
+        return Ok(Box::new(BufReader::new(zstd::stream::read::Decoder::new(
+            file,
+        )?)));
+    }
+    Ok(Box::new(BufReader::new(file)))
+}
+
+fn rewrite_codex_rollout_header(
+    path: &Path,
+    codex_dir: &Path,
+    backup_root: &Path,
+    rewrite: impl FnOnce(&str) -> Option<String>,
+) -> Result<bool, AppError> {
+    let metadata = fs::metadata(path).map_err(|error| AppError::io(path, error))?;
+    let mut source = open_rollout(path).map_err(|error| AppError::io(path, error))?;
+    let mut header = String::new();
+    source
+        .read_line(&mut header)
+        .map_err(|error| AppError::io(path, error))?;
+    let Some(rewritten) = rewrite(&header) else {
+        return Ok(false);
+    };
+
+    crate::config::assert_safe_test_write_path(path);
+    let parent = path.parent().expect("rollout has a parent directory");
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|error| AppError::io(path, error))?;
+    let mut write_history = |mut destination: &mut dyn Write| -> io::Result<()> {
+        destination.write_all(rewritten.as_bytes())?;
+        io::copy(&mut source, &mut destination)?;
+        Ok(())
+    };
+    if compressed_rollout(path) {
+        let mut encoder = zstd::stream::write::Encoder::new(temp.as_file_mut(), 1)
+            .map_err(|error| AppError::io(path, error))?;
+        write_history(&mut encoder).map_err(|error| AppError::io(path, error))?;
+        encoder
+            .finish()
+            .map_err(|error| AppError::io(path, error))?;
+    } else {
+        write_history(temp.as_file_mut()).map_err(|error| AppError::io(path, error))?;
+    }
+    temp.as_file()
+        .set_permissions(metadata.permissions())
+        .map_err(|error| AppError::io(path, error))?;
+    if let Ok(mtime) = metadata.modified() {
+        temp.as_file()
+            .set_modified(mtime)
+            .map_err(|error| AppError::io(path, error))?;
+    }
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| AppError::io(path, error))?;
+
+    ensure_codex_session_file_unchanged(path, metadata.modified().ok(), metadata.len())?;
+    backup_codex_jsonl_file(path, codex_dir, backup_root)?;
+    ensure_codex_session_file_unchanged(path, metadata.modified().ok(), metadata.len())?;
+    temp.persist(path)
+        .map_err(|error| AppError::io(path, error.error))?;
+    Ok(true)
+}
+
+/// Replace only the provider value. Padded whitespace keeps byte offsets into
+/// this rollout valid for both paginated history and native forks.
+fn rewrite_provider_header(
+    header: &str,
+    destination: impl FnOnce(&Value) -> Option<&'static str>,
+) -> Option<String> {
+    static PROVIDER_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#""model_provider"\s*:\s*("(?:[^"\\]|\\.)*")"#)
+            .expect("provider string pattern")
+    });
+    let mut expected: Value = serde_json::from_str(header).ok()?;
+    if expected.get("type")?.as_str()? != "session_meta" {
+        return None;
+    }
+    let payload = expected.get_mut("payload")?;
+    let target = destination(payload)?;
+    *payload.get_mut("model_provider")? = Value::String(target.to_string());
+    let token = serde_json::to_string(target).ok()?;
+
+    for capture in PROVIDER_VALUE.captures_iter(header) {
+        let value = capture.get(1)?;
+        let Some(padding) = value.len().checked_sub(token.len()) else {
+            continue;
+        };
+        let mut candidate = String::with_capacity(header.len());
+        candidate.push_str(&header[..value.start()]);
+        candidate.push_str(&token);
+        candidate.extend(std::iter::repeat_n(' ', padding));
+        candidate.push_str(&header[value.end()..]);
+        if serde_json::from_str::<Value>(&candidate).ok().as_ref() == Some(&expected) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn rewrite_codex_session_file_for_provider_bucket(
     path: &Path,
     codex_dir: &Path,
@@ -1502,6 +1861,7 @@ fn migrate_codex_state_db_provider_bucket(
         return Ok(0);
     }
 
+    crate::config::assert_safe_test_write_path(db_path);
     let mut conn = Connection::open(db_path)
         .map_err(|e| AppError::Database(format!("打开 Codex state DB 失败: {e}")))?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -1513,32 +1873,30 @@ fn migrate_codex_state_db_provider_bucket(
         return Ok(0);
     }
 
-    let placeholders = placeholders(source_provider_ids.len());
+    let source_params = placeholders(source_provider_ids.len());
     let count_sql =
-        format!("SELECT COUNT(*) FROM threads WHERE model_provider IN ({placeholders})");
+        format!("SELECT COUNT(*) FROM threads WHERE model_provider IN ({source_params})");
     let matching_rows: i64 = conn
-        .query_row(
-            &count_sql,
-            params_from_iter(source_provider_ids.iter()),
-            |row| row.get(0),
-        )
+        .query_row(&count_sql, params_from_iter(source_provider_ids), |row| {
+            row.get(0)
+        })
         .map_err(|e| AppError::Database(format!("统计 Codex state DB 待迁移行失败: {e}")))?;
     if matching_rows == 0 {
         return Ok(0);
     }
 
     backup_codex_state_db(db_path, codex_dir, backup_root, &conn)?;
-
+    // The selected provider's default applies to new threads. Existing
+    // threads keep their saved model when only the routing bucket changes.
     let update_sql =
-        format!("UPDATE threads SET model_provider = ? WHERE model_provider IN ({placeholders})");
-    let mut values = Vec::with_capacity(source_provider_ids.len() + 1);
-    values.push(CC_SWITCH_CODEX_MODEL_PROVIDER_ID.to_string());
-    values.extend(source_provider_ids.iter().cloned());
+        format!("UPDATE threads SET model_provider = ? WHERE model_provider IN ({source_params})");
+    let values = std::iter::once(CC_SWITCH_CODEX_MODEL_PROVIDER_ID)
+        .chain(source_provider_ids.iter().map(String::as_str));
     let tx = conn
         .transaction()
         .map_err(|e| AppError::Database(format!("开启 Codex state DB 迁移事务失败: {e}")))?;
     let changed = tx
-        .execute(&update_sql, params_from_iter(values.iter()))
+        .execute(&update_sql, params_from_iter(values))
         .map_err(|e| AppError::Database(format!("迁移 Codex state DB provider 失败: {e}")))?;
     tx.commit()
         .map_err(|e| AppError::Database(format!("提交 Codex state DB 迁移事务失败: {e}")))?;

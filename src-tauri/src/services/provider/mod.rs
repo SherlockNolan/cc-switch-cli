@@ -729,11 +729,12 @@ impl ProviderService {
     }
 
     fn is_codex_official_provider(provider: &Provider) -> bool {
-        provider
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.codex_official)
-            .unwrap_or(false)
+        provider.is_codex_auth_json_only()
+            || provider
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.codex_official)
+                .unwrap_or(false)
             || provider
                 .category
                 .as_deref()
@@ -1478,6 +1479,10 @@ impl ProviderService {
                         guard.common_config_snippets.codex.clone(),
                     )
                 };
+
+                if provider.is_codex_auth_json_only() {
+                    return Ok(());
+                }
 
                 // Read auth from disk; if absent, fall back to the DB snapshot's auth
                 // so that WebDAV-synced credentials are not overwritten with empty data.
@@ -3421,7 +3426,7 @@ impl ProviderService {
             return pi::enable(state, provider_id).map(|_| ());
         }
         if !app_type.is_additive_mode() {
-            state
+            let target = state
                 .db
                 .get_provider_by_id(provider_id, app_type.as_str())?
                 .ok_or_else(|| {
@@ -3438,6 +3443,13 @@ impl ProviderService {
                 .map_err(AppError::Message)?;
 
             if should_hot_switch {
+                if matches!(app_type, AppType::Codex) && target.is_codex_auth_json_only() {
+                    return Err(AppError::localized(
+                        "provider.codex.auth_json_only.proxy_active",
+                        "请关闭 Codex 代理接管后再切换到仅 auth.json 的供应商",
+                        "Disable Codex proxy takeover before switching to an auth.json-only provider",
+                    ));
+                }
                 futures::executor::block_on(
                     state
                         .proxy_service
@@ -3912,6 +3924,10 @@ impl ProviderService {
                             provider.id
                         ),
                     ));
+                }
+
+                if provider.is_codex_auth_json_only() {
+                    return crate::codex_config::validate_codex_auth_json_profile(auth);
                 }
 
                 if let Some(config_value) = settings.get("config") {

@@ -2273,7 +2273,6 @@ fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
         | Action::SetClaudePluginIntegration { .. }
         | Action::SetPreserveCodexOfficialAuth { .. }
         | Action::SetCodexUnifiedSessionHistory { .. }
-        | Action::CodexStopProcesses { .. }
         | Action::CodexCopyHistory(_)
         | Action::SetPreferredEditor { .. }
         | Action::SetManagedProxyForCurrentApp { .. }
@@ -2291,6 +2290,7 @@ fn cache_invalidation_for_action(action: &Action) -> CacheInvalidation {
         | Action::ConfigS3Download => CacheInvalidation::AppStateRecreated,
 
         Action::ProviderSwitch { .. }
+        | Action::CodexStopProcesses { .. }
         | Action::ProviderRemoveFromConfig { .. }
         | Action::ProviderSetDefaultModel { .. }
         | Action::ProviderImportLiveConfig
@@ -2713,22 +2713,6 @@ fn queue_codex_history_action(
     tracker: &mut RequestTracker,
     action: Action,
 ) -> Action {
-    use crate::cli::codex_switch;
-    if let Action::CodexStopProcesses { history, stop } = action {
-        if stop {
-            match codex_switch::stop_processes() {
-                Ok(message) => app.push_toast(message, ToastKind::Info),
-                Err(err) => app.push_toast(err, ToastKind::Warning),
-            }
-        }
-        app.overlay = app::Overlay::Confirm(app::ConfirmOverlay {
-            title: crate::t!("Copy Codex history", "同步 Codex 聊天历史").into(),
-            message: codex_switch::copy_prompt().into(),
-            action: app::ConfirmAction::CodexCopyHistory(history),
-        });
-        return Action::None;
-    }
-
     if tracker.active.is_some()
         && (matches!(action, Action::Quit)
             || (matches!(action, Action::ProviderSwitch { .. })

@@ -828,6 +828,13 @@ fn provider_field_help(app_type: AppType, field: ProviderAddField) -> HelpConten
                 "Disables Claude Code's auto-upgrade by writing env.DISABLE_AUTOUPDATER=1; turning it off removes the variable.",
             ),
         ),
+        ProviderAddField::CodexAuthJson => HelpContent::new(
+            "auth.json",
+            help_lines(
+                "粘贴一份有效的 Codex auth.json。切换到此供应商时，CC Switch 会把这份认证写到 Codex 的登录文件。",
+                "Paste a valid Codex auth.json. Switching to this provider writes these credentials to the Codex login file.",
+            ),
+        ),
         ProviderAddField::CodexOAuthAccount => HelpContent::new(
             texts::tui_label_chatgpt_account(),
             help_lines(

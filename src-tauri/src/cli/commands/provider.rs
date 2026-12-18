@@ -684,6 +684,9 @@ pub enum ProviderCommand {
     Switch {
         /// Provider ID to switch to
         id: String,
+        /// Close running Codex processes using this configuration before switching
+        #[arg(long)]
+        restart_codex: bool,
     },
     /// Add a new provider (non-interactive; use the TUI for interactive add)
     Add {
@@ -726,6 +729,9 @@ pub enum ProviderCommand {
         /// Raw settings_config read from a JSON file (any app, advanced use)
         #[arg(long)]
         config_file: Option<PathBuf>,
+        /// Read a Codex auth.json for the codex-auth-json template
+        #[arg(long, conflicts_with_all = ["config", "config_file", "account_id"])]
+        auth_file: Option<PathBuf>,
         /// Website URL (optional)
         #[arg(long)]
         website_url: Option<String>,
@@ -860,7 +866,9 @@ pub fn execute_with_state(
     match cmd {
         ProviderCommand::List => provider_inspect::list_providers(app_type, initial_state),
         ProviderCommand::Current => provider_inspect::show_current(app_type, initial_state),
-        ProviderCommand::Switch { id } => switch_provider(app_type, &id, initial_state),
+        ProviderCommand::Switch { id, restart_codex } => {
+            switch_provider(app_type, &id, restart_codex, initial_state)
+        }
         ProviderCommand::Add {
             template,
             name,
@@ -875,6 +883,7 @@ pub fn execute_with_state(
             subagent_model,
             config,
             config_file,
+            auth_file,
             website_url,
             notes,
             sort_index,
@@ -901,6 +910,7 @@ pub fn execute_with_state(
                 subagent_model,
                 config,
                 config_file,
+                auth_file,
                 website_url,
                 notes,
                 sort_index,
@@ -1038,6 +1048,7 @@ fn resolve_provider_for_switch(
 fn switch_provider(
     app_type: AppType,
     id: &str,
+    restart_codex: bool,
     initial_state: Option<AppState>,
 ) -> Result<(), AppError> {
     let state = resolve_state(initial_state)?;
@@ -1051,10 +1062,41 @@ fn switch_provider(
     let id = resolved_id.as_str();
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    use crate::cli::codex_switch;
     let history = interactive
-        .then(|| crate::cli::codex_switch::HistoryCopy::before_switch(&state, &app_type, id))
+        .then(|| codex_switch::HistoryCopy::before_switch(&state, &app_type, id))
         .flatten();
-    ProviderService::switch(&state, app_type.clone(), id)?;
+    if codex_switch::needs_restart(&state, &app_type)? {
+        let approved = restart_codex
+            || (interactive
+                && Confirm::new(codex_switch::stop_prompt())
+                    .with_default(false)
+                    .prompt()
+                    .unwrap_or(false));
+        if !approved {
+            return Err(AppError::Message(
+                crate::t!(
+                    "Switch cancelled. Close Codex first, or rerun with --restart-codex.",
+                    "已取消切换。请先关闭 Codex，或使用 --restart-codex 重试。"
+                )
+                .into(),
+            ));
+        }
+        println!(
+            "{}",
+            info(codex_switch::stop_processes().map_err(AppError::Message)?)
+        );
+    }
+    if matches!(app_type, AppType::Codex) && !skip_live_sync {
+        println!(
+            "{}",
+            info(crate::t!(
+                "Switching Codex provider…",
+                "正在切换 Codex 供应商…"
+            ))
+        );
+    }
+    codex_switch::switch_provider(&state, app_type.clone(), id)?;
     let history = history.map(crate::cli::codex_switch::HistoryCopy::after_switch);
     if let Err(err) =
         crate::claude_plugin::sync_claude_plugin_on_provider_switch(&app_type, &provider)
@@ -1081,17 +1123,6 @@ fn switch_provider(
         );
     }
     if let Some(history) = history {
-        use crate::cli::codex_switch;
-        if Confirm::new(codex_switch::stop_prompt())
-            .with_default(false)
-            .prompt()
-            .unwrap_or(false)
-        {
-            match codex_switch::stop_processes() {
-                Ok(message) => println!("{}", info(message)),
-                Err(error) => eprintln!("{}", warning(&error)),
-            }
-        }
         if Confirm::new(codex_switch::copy_prompt())
             .with_default(false)
             .prompt()
@@ -1183,6 +1214,7 @@ struct AddProviderArgs {
     subagent_model: Option<String>,
     config: Option<String>,
     config_file: Option<PathBuf>,
+    auth_file: Option<PathBuf>,
     website_url: Option<String>,
     notes: Option<String>,
     sort_index: Option<usize>,
@@ -1757,6 +1789,15 @@ fn add_provider(
 
     let template = args.template.unwrap_or(ProviderAddTemplate::Custom);
     validate_provider_add_template(&app_type, template)?;
+    if args.auth_file.is_some() && template != ProviderAddTemplate::CodexAuthJson {
+        return Err(AppError::InvalidInput(
+            crate::t!(
+                "--auth-file requires --app codex and --template codex-auth-json",
+                "--auth-file 需要配合 --app codex 和 --template codex-auth-json"
+            )
+            .into(),
+        ));
+    }
 
     let raw_config = load_raw_settings_config(&args)?;
     let mut settings_prompt_result: Option<SettingsConfigPromptResult> = None;
@@ -1800,7 +1841,17 @@ fn add_provider(
             || args.api_key.is_some()
             || args.model.is_some()
             || args.has_claude_role_models();
-        if template.supports_field_overrides() {
+        if template == ProviderAddTemplate::CodexAuthJson {
+            if has_field_input {
+                return Err(add_template_rejects_config_error(template));
+            }
+            let path = args
+                .auth_file
+                .as_deref()
+                .ok_or_else(|| add_missing_field_error("--auth-file"))?;
+            let auth = crate::config::read_json_file::<serde_json::Value>(path)?;
+            provider.settings_config["auth"] = auth;
+        } else if template.supports_field_overrides() {
             // Sponsor / third-party templates: fold the CLI field values into the
             // template's prefilled settings_config (base_url is inherited when
             // --base-url is omitted).

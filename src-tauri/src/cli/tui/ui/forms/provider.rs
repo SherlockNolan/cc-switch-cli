@@ -684,6 +684,19 @@ fn render_provider_preview(
     theme: &super::theme::Theme,
 ) {
     if matches!(provider.app_type, AppType::Codex) {
+        if provider.is_codex_auth_json_only() {
+            let auth_text = codex_auth_preview_text(provider);
+            render_form_text_preview(
+                frame,
+                texts::tui_codex_auth_json_title(),
+                &auth_text,
+                0,
+                matches!(provider.focus, FormFocus::JsonPreview),
+                area,
+                theme,
+            );
+            return;
+        }
         if compact {
             match provider.codex_preview_section {
                 CodexPreviewSection::Auth => {
@@ -795,6 +808,17 @@ fn render_provider_preview(
 }
 
 pub(crate) fn codex_auth_preview_text(provider: &super::form::ProviderAddFormState) -> String {
+    if provider.is_codex_auth_json_only() {
+        return provider
+            .extra
+            .pointer("/settingsConfig/auth")
+            .filter(|auth| crate::codex_config::codex_auth_has_openai_account_material(auth))
+            .map(|_| crate::t!("Saved", "已填写"))
+            .unwrap_or_else(|| {
+                crate::t!("Press Enter to paste auth.json", "按 Enter 粘贴 auth.json")
+            })
+            .to_string();
+    }
     let mut auth_value = provider
         .extra
         .get("settingsConfig")
@@ -1966,6 +1990,7 @@ pub(crate) fn provider_field_label_and_value(
             texts::tui_label_claude_disable_auto_upgrade().to_string()
         }
         ProviderAddField::CodexOAuthAccount => texts::tui_label_chatgpt_account().to_string(),
+        ProviderAddField::CodexAuthJson => "auth.json".to_string(),
         ProviderAddField::CodexFastMode => texts::tui_label_codex_fast_mode().to_string(),
         ProviderAddField::CodexBaseUrl => texts::tui_label_base_url().to_string(),
         ProviderAddField::CodexAnthropicApiKeyField => {
@@ -2129,6 +2154,7 @@ pub(crate) fn provider_field_label_and_value(
             }
         }
         ProviderAddField::CodexOAuthAccount => codex_oauth_account_for_display(provider),
+        ProviderAddField::CodexAuthJson => codex_auth_preview_text(provider),
         ProviderAddField::CodexFastMode => {
             if provider.codex_fast_mode {
                 format!("[{}]", texts::tui_marker_active())

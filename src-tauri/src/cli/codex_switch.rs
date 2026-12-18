@@ -16,8 +16,8 @@ use crate::store::AppState;
 
 pub(crate) fn stop_prompt() -> &'static str {
     crate::t!(
-        "Close all Codex processes owned by the current user? Running sessions will be interrupted.",
-        "是否关闭当前系统用户的所有 Codex 进程？正在运行的 Codex 会话会中断。"
+        "Close Codex processes using this configuration before switching? Running sessions will be interrupted.",
+        "切换前是否关闭正在使用这份配置的 Codex 进程？正在运行的会话会中断。"
     )
 }
 
@@ -28,7 +28,7 @@ pub(crate) fn copy_prompt() -> &'static str {
     )
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn stop_processes() -> Result<&'static str, String> {
     let uid = unsafe { libc::geteuid() }.to_string();
     let status = std::process::Command::new("pkill")
@@ -55,6 +55,230 @@ pub(crate) fn stop_processes() -> Result<&'static str, String> {
         "当前系统无法从此处关闭 Codex 进程。"
     )
     .into())
+}
+
+/// Limit the restart to the current user and the Codex home being switched.
+/// Multiple independent Codex homes can run on the same machine.
+#[cfg(target_os = "linux")]
+fn running_codex_pids(home: &Path) -> Result<Vec<i32>, crate::error::AppError> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    let uid = unsafe { libc::geteuid() };
+    let proc = Path::new("/proc");
+    let entries = fs::read_dir(proc).map_err(|error| crate::error::AppError::io(proc, error))?;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        let path = entry.path();
+        if !fs::metadata(&path).is_ok_and(|metadata| metadata.uid() == uid)
+            || !fs::read(path.join("comm")).is_ok_and(|name| name == b"codex\n")
+        {
+            continue;
+        }
+        let is_exited = || match fs::read_to_string(path.join("stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, fields)| fields.starts_with("Z ") || fields.starts_with("X ")),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        let environment = match fs::read(path.join("environ")) {
+            Ok(environment) if environment.is_empty() => continue,
+            Ok(environment) => environment,
+            Err(error) if error.kind() == io::ErrorKind::NotFound || is_exited() => continue,
+            Err(error) => return Err(crate::error::AppError::io(path.join("environ"), error)),
+        };
+        let env_path = |key: &[u8]| {
+            environment
+                .split(|byte| *byte == 0)
+                .find_map(|entry| entry.strip_prefix(key).filter(|x| !x.is_empty()))
+                .map(|entry| PathBuf::from(std::ffi::OsStr::from_bytes(entry)))
+        };
+        let candidate =
+            env_path(b"CODEX_HOME=").or_else(|| env_path(b"HOME=").map(|dir| dir.join(".codex")));
+        if let Some(candidate) = candidate {
+            let candidate = if candidate.is_relative() {
+                let Ok(cwd) = fs::read_link(path.join("cwd")) else {
+                    continue;
+                };
+                cwd.join(candidate)
+            } else {
+                candidate
+            };
+            if candidate.canonicalize().unwrap_or(candidate) == home {
+                pids.push(pid);
+            }
+        }
+    }
+    Ok(pids)
+}
+
+pub(crate) fn has_running_codex(home: &Path) -> Result<bool, crate::error::AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(!running_codex_pids(home)?.is_empty())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = home;
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let status = std::process::Command::new("pgrep")
+            .args(["-u", &uid, "-x", "codex"])
+            .stdout(Stdio::null())
+            .status()
+            .map_err(|error| crate::error::AppError::Message(format!("pgrep: {error}")))?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(crate::error::AppError::Message(format!("pgrep: {status}"))),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn stop_processes() -> Result<&'static str, String> {
+    let home = crate::codex_config::get_codex_config_dir();
+    let pids = running_codex_pids(&home).map_err(|error| error.to_string())?;
+    if pids.is_empty() {
+        return Ok(crate::t!(
+            "No Codex processes to close.",
+            "没有需要关闭的 Codex 进程。"
+        ));
+    }
+    for pid in pids {
+        if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(format!("Cannot stop Codex PID {pid}: {error}"));
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while has_running_codex(&home).map_err(|error| error.to_string())? {
+        if std::time::Instant::now() >= deadline {
+            return Err(crate::t!(
+                "Codex is still running. Close the client and retry the provider switch.",
+                "Codex 仍在运行。请关闭客户端后重试切换供应商。"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(75));
+    }
+    Ok(crate::t!("Closed Codex processes.", "已关闭 Codex 进程。"))
+}
+
+pub(crate) fn needs_restart(
+    state: &AppState,
+    app: &AppType,
+) -> Result<bool, crate::error::AppError> {
+    if !matches!(app, AppType::Codex) || !crate::sync_policy::should_sync_live(app) {
+        return Ok(false);
+    }
+    if state
+        .proxy_service
+        .is_app_takeover_active_sync(app)
+        .map_err(crate::error::AppError::Message)?
+    {
+        return Ok(false);
+    }
+    has_running_codex(&crate::codex_config::get_codex_config_dir())
+}
+
+pub(crate) fn switch_provider(
+    state: &AppState,
+    app: AppType,
+    target: &str,
+) -> Result<(), crate::error::AppError> {
+    use crate::error::AppError;
+    use crate::live::project::codex::{CodexProjection, Route, RowInput};
+
+    if needs_restart(state, &app)? {
+        return Err(AppError::Message(crate::t!(
+            "Codex is still running with the current provider. Close it before switching, or use --restart-codex.",
+            "Codex 仍在用当前供应商。请先关闭 Codex，或用 --restart-codex 切换。"
+        ).into()));
+    }
+    let shared_route = if matches!(app, AppType::Codex)
+        && crate::sync_policy::should_sync_live(&app)
+        && !state
+            .proxy_service
+            .is_app_takeover_active_sync(&app)
+            .map_err(AppError::Message)?
+    {
+        let row = state
+            .db
+            .get_provider_by_id(target, app.as_str())?
+            .ok_or_else(|| AppError::Message(format!("Provider not found: {target}")))?;
+        matches!(
+            CodexProjection::of(&RowInput {
+                settings: &row.settings_config,
+                official: ProviderService::codex_live_write_category(&row) == Some("official"),
+                proxy_injected_oauth: false,
+            })?
+            .route,
+            Route::Official | Route::Custom { .. }
+        )
+    } else {
+        false
+    };
+
+    let _switch_lock = if shared_route {
+        let path =
+            crate::codex_config::get_codex_config_dir().join(".cc-switch-provider-switch.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|error| AppError::io(&path, error))?;
+        file.try_lock().map_err(|error| {
+            AppError::Message(format!(
+                "Another Codex provider switch is in progress: {error}"
+            ))
+        })?;
+        Some(file)
+    } else {
+        None
+    };
+    let enabled = if shared_route {
+        crate::services::codex_history::enable_shared_route_for_switch(state)?
+    } else {
+        false
+    };
+    if let Err(error) = ProviderService::switch(state, app, target) {
+        if enabled {
+            // Leave the intent in place if the live write already committed.
+            log::warn!("Shared Codex history enabled; retry the provider switch if needed");
+        }
+        return Err(error);
+    }
+    if shared_route {
+        let outcome = crate::codex_history_migration::reconcile_codex_history_on_switch().map_err(|error| {
+            AppError::Message(crate::t!(
+                format!("Provider selected; repairing existing Codex sessions failed: {error}. Retry the same switch."),
+                format!("供应商已选择，但修复原有 Codex 会话失败：{error}。可重试切换到同一供应商。")
+            ))
+        })?;
+        if outcome.skipped_reason.as_deref() == Some("codex_running") {
+            return Err(AppError::Message(crate::t!(
+                "Provider selected, but Codex started before the history repair. Close it and retry the same switch.",
+                "供应商已选择，但 Codex 在修复历史前启动了。请关闭后重试切换到同一供应商。"
+            ).into()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

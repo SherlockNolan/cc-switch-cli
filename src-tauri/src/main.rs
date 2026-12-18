@@ -57,7 +57,10 @@ fn run(cli: Cli) -> Result<(), AppError> {
             cc_switch_lib::cli::commands::provider::execute_with_state(cmd, cli.app, startup_state)
         }
         Some(Commands::Use { id }) => cc_switch_lib::cli::commands::provider::execute_with_state(
-            cc_switch_lib::cli::commands::provider::ProviderCommand::Switch { id },
+            cc_switch_lib::cli::commands::provider::ProviderCommand::Switch {
+                id,
+                restart_codex: false,
+            },
             cli.app,
             startup_state,
         ),

@@ -34,6 +34,20 @@ pub(crate) fn prepare(
 ) -> Result<Prepared, crate::error::AppError> {
     use super::ProviderService;
     use crate::codex_config::*;
+    let auth_json_only = target.is_some_and(crate::provider::Provider::is_codex_auth_json_only);
+    let live_config = read_and_validate_codex_config_text()?;
+    let auth_store = codex_config_auth_store_mode(&live_config);
+    if auth_json_only {
+        validate_codex_auth_json_profile(row_auth)?;
+        if auth_store != CodexAuthStoreMode::File {
+            return Err(crate::error::AppError::localized(
+                "provider.codex.auth_json_only.file_store_required",
+                "仅 auth.json 的供应商需要 Codex 的 cli_auth_credentials_store = \"file\"",
+                "An auth.json-only provider requires Codex cli_auth_credentials_store = \"file\"",
+            ));
+        }
+    }
+
     let is_official = |provider: &&crate::provider::Provider| {
         ProviderService::codex_live_write_category(provider) == Some("official")
     };
@@ -80,8 +94,9 @@ pub(crate) fn prepare(
             LoginStash::seeded_from_rows(
                 rows.iter()
                     .filter(is_official)
+                    .filter(|p| !p.is_codex_auth_json_only())
                     .filter_map(|p| p.settings_config.get("auth"))
-                    .chain(official.then_some(row_auth)),
+                    .chain((official && !auth_json_only).then_some(row_auth)),
             ),
             false,
         ),
@@ -92,7 +107,9 @@ pub(crate) fn prepare(
             .as_ref()
             .and_then(|meta| meta.managed_account_id_for("codex_oauth"))
     };
-    let target_account = target.filter(|_| official).and_then(account_id);
+    let target_account = target
+        .filter(|_| official && !auth_json_only)
+        .and_then(account_id);
     let outgoing_account = previous
         .and_then(account_id)
         .filter(|account| Some(account) != target_account.as_ref());
@@ -145,6 +162,7 @@ pub(crate) fn prepare(
     let path = get_codex_auth_path();
     let (auth_bytes, auth_readable) = match crate::live::engine::read_current(&path) {
         Ok(bytes) => (bytes, true),
+        Err(err) if auth_json_only => return Err(err.into()),
         Err(err) => {
             log::warn!("Cannot read Codex auth.json; leaving it unchanged: {err}");
             (None, false)
@@ -173,7 +191,9 @@ pub(crate) fn prepare(
         leaving_official: previous
             .filter(|p| is_official(p) && account_id(p).is_none())
             .and_then(|p| p.settings_config.get("auth")),
-        target: if let Some(auth) = target_auth.as_ref() {
+        target: if auth_json_only {
+            AuthTarget::ProfileFile { auth: row_auth }
+        } else if let Some(auth) = target_auth.as_ref() {
             AuthTarget::Managed { auth }
         } else if official {
             AuthTarget::Official { row_auth }
@@ -203,8 +223,7 @@ pub(crate) fn prepare(
         official,
         proxy_injected_oauth: false,
     })?;
-    let live_config = crate::codex_config::read_and_validate_codex_config_text()?;
-    let login = match codex_config_auth_store_mode(&live_config) {
+    let login = match auth_store {
         CodexAuthStoreMode::File => plan.login_on_disk,
         CodexAuthStoreMode::Ephemeral => false,
         _ => official || proxy || preserve,
@@ -243,7 +262,9 @@ pub(crate) fn prepare(
                 .map(crate::live::patch::WholeFile::Write)
         }
         _ if marker_pre.is_some()
-            && ((live_is_managed && plan.auth == Some(None)) || outgoing_missing) =>
+            && (auth_json_only
+                || (live_is_managed && plan.auth == Some(None))
+                || outgoing_missing) =>
         {
             Some(crate::live::patch::WholeFile::Delete)
         }

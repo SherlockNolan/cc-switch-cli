@@ -278,6 +278,7 @@ pub enum ProviderAddField {
     ClaudeEffortMax,
     ClaudeDisableAutoUpgrade,
     CodexOAuthAccount,
+    CodexAuthJson,
     CodexFastMode,
     CodexBaseUrl,
     CodexAnthropicApiKeyField,

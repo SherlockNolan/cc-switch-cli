@@ -18,6 +18,21 @@ pub fn set_unified_session_history_enabled(
     )
 }
 
+/// Upgrade older installations when switching between OpenAI-compatible
+/// providers. A recorded opt-out from the history settings takes precedence.
+pub(crate) fn enable_shared_route_for_switch(
+    state: &crate::store::AppState,
+) -> Result<bool, AppError> {
+    let settings = crate::settings::get_settings();
+    if settings.unify_codex_session_history || settings.unify_codex_migrate_existing.is_some() {
+        return Ok(false);
+    }
+    // The switch itself projects the target, so do not rewrite the outgoing
+    // credentials merely to enable the shared provider ID.
+    let outcome = set_unified_session_history_enabled_with(state, true, true, |_| Ok(false))?;
+    Ok(outcome.changed)
+}
+
 fn set_unified_session_history_enabled_with(
     state: &crate::store::AppState,
     enabled: bool,
@@ -60,9 +75,7 @@ fn set_unified_session_history_enabled_with(
         if let Err(err) = crate::settings::clear_codex_official_history_unify_migration() {
             log::warn!("Failed to clear unified Codex history migration marker: {err}");
         }
-        if let Err(err) = crate::settings::clear_codex_unify_migrate_existing() {
-            log::warn!("Failed to clear unified Codex history migration intent: {err}");
-        }
+        // Some(false) records a deliberate opt-out for subsequent switches.
     }
 
     Ok(CodexHistoryToggleOutcome { changed: true })

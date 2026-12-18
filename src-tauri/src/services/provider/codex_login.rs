@@ -12,7 +12,7 @@
 //! 托管账号的登录在账号管理器里，不进暂存。
 //!
 //! 官方卡的行里存着的 OAuth 登录（旧版回填进去的）只在暂存文件第一次建立时读一次，
-//! 作为暂存的初始内容；之后以暂存为准，行里的快照不再使用。
+//! 作为暂存的初始内容；之后以暂存为准。仅 auth.json 类型显式使用该行保存的凭据。
 
 use std::collections::BTreeMap;
 
@@ -115,6 +115,8 @@ pub(crate) enum AuthTarget<'a> {
     Official { row_auth: &'a Value },
     /// 托管账号：整份写它的登录。
     Managed { auth: &'a Value },
+    /// 用户显式选择该 profile 中的 auth.json。
+    ProfileFile { auth: &'a Value },
 }
 
 pub(crate) struct AuthInput<'a> {
@@ -178,8 +180,8 @@ pub(crate) fn plan(input: AuthInput<'_>) -> AuthPlan {
             (managed || residue || (!preserve && input.live.is_some())).then_some(None)
         }
         AuthTarget::ProxyThirdParty => managed.then_some(None),
-        AuthTarget::Managed { auth } => {
-            if let Some(live) = native {
+        AuthTarget::Managed { auth } | AuthTarget::ProfileFile { auth } => {
+            if let Some(live) = native.filter(|live| *live != auth) {
                 stash.put(live);
             }
             Some(Some(auth.clone()))

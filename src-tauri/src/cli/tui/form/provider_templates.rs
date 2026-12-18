@@ -29,6 +29,7 @@ enum ProviderTemplateId {
     ClaudeOfficial,
     CodexOAuth,
     OpenAiOfficial,
+    CodexAuthJson,
     Builtin(BuiltinProviderPresetId),
     GoogleOAuth,
 }
@@ -136,7 +137,7 @@ static PROVIDER_TEMPLATE_DEFS_CLAUDE: [ProviderTemplateDef; 3] = [
     },
 ];
 
-static PROVIDER_TEMPLATE_DEFS_CODEX: [ProviderTemplateDef; 2] = [
+static PROVIDER_TEMPLATE_DEFS_CODEX: [ProviderTemplateDef; 3] = [
     ProviderTemplateDef {
         id: ProviderTemplateId::Custom,
         label: "Custom",
@@ -144,6 +145,10 @@ static PROVIDER_TEMPLATE_DEFS_CODEX: [ProviderTemplateDef; 2] = [
     ProviderTemplateDef {
         id: ProviderTemplateId::OpenAiOfficial,
         label: "OpenAI Official",
+    },
+    ProviderTemplateDef {
+        id: ProviderTemplateId::CodexAuthJson,
+        label: "Auth JSON only",
     },
 ];
 
@@ -687,14 +692,21 @@ impl ProviderAddFormState {
                     self.claude_hide_attribution = true;
                     self.claude_hide_attribution_touched = true;
                 }
-                ProviderTemplateId::OpenAiOfficial => {
+                ProviderTemplateId::OpenAiOfficial | ProviderTemplateId::CodexAuthJson => {
                     self.extra = json!({
                         "category": "official",
                         "meta": {
                             "codexOfficial": true,
                         }
                     });
-                    self.name.set("OpenAI Official");
+                    self.codex_oauth_account_id = None;
+                    if template_id == ProviderTemplateId::CodexAuthJson {
+                        self.extra["meta"]["providerType"] =
+                            json!(crate::codex_config::CODEX_AUTH_JSON_ONLY_PROVIDER_TYPE);
+                        self.name.set(crate::t!("Auth JSON only", "仅 auth.json"));
+                    } else {
+                        self.name.set("OpenAI Official");
+                    }
                     self.website_url.set("https://chatgpt.com/codex");
                     self.codex_api_key.set("");
                     self.codex_base_url.set("");

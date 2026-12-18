@@ -97,8 +97,7 @@ pub enum Action {
         id: String,
     },
     CodexStopProcesses {
-        history: crate::cli::codex_switch::HistoryCopy,
-        stop: bool,
+        id: String,
     },
     CodexCopyHistory(crate::cli::codex_switch::HistoryCopy),
     ProviderRemoveFromConfig {

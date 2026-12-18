@@ -491,17 +491,28 @@ impl ProviderService {
         let auth = settings
             .get("auth")
             .ok_or_else(|| AppError::Config("Codex 供应商配置缺少 'auth' 字段".to_string()))?;
-        let cfg_text = settings
-            .get("config")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AppError::Config("Codex 供应商配置缺少 'config' 字段或不是字符串".to_string())
-            })?;
+        let cfg_text = if provider.is_codex_auth_json_only() {
+            ""
+        } else {
+            settings
+                .get("config")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    AppError::Config("Codex 供应商配置缺少 'config' 字段或不是字符串".to_string())
+                })?
+        };
 
         let profile = crate::proxy::providers::codex_provider_catalog_tool_profile(provider);
+        let auth_only_settings;
+        let catalog_settings = if provider.is_codex_auth_json_only() {
+            auth_only_settings = serde_json::json!({ "auth": auth, "config": "" });
+            &auth_only_settings
+        } else {
+            &provider.settings_config
+        };
         let prepared_config =
             crate::codex_config::prepare_codex_config_text_with_model_catalog_payload(
-                &provider.settings_config,
+                catalog_settings,
                 cfg_text,
                 profile,
             )?;

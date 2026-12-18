@@ -619,6 +619,16 @@ impl App {
                 provider.toggle_claude_disable_auto_upgrade();
                 Action::None
             }
+            ProviderAddField::CodexAuthJson => {
+                if !matches!(key.code, KeyCode::Enter) {
+                    return Action::None;
+                }
+                let Some(FormState::ProviderAdd(provider)) = self.form.as_mut() else {
+                    return Action::None;
+                };
+                provider.codex_preview_section = form::CodexPreviewSection::Auth;
+                self.open_codex_provider_preview_editor(data)
+            }
             ProviderAddField::CodexOAuthAccount => {
                 if matches!(key.code, KeyCode::Enter) {
                     let selected = self
@@ -1720,7 +1730,12 @@ impl App {
             return Action::None;
         };
 
-        match provider.codex_preview_section {
+        let section = if provider.is_codex_auth_json_only() {
+            form::CodexPreviewSection::Auth
+        } else {
+            provider.codex_preview_section
+        };
+        match section {
             form::CodexPreviewSection::Auth => {
                 let provider_json = provider.to_provider_json_value();
                 let auth_value = provider_json
